@@ -1,0 +1,1987 @@
+Below are two integrated writeups.
+
+- **Writeup I** is the **formal/theoretical specification**.
+- **Writeup II** is the **implementation + testing blueprint**.
+
+I’ve folded in the earlier improvements:
+
+- bucketized depth-time lattice,
+- explicit horizontal and vertical operators,
+- oracle self-value and context-value,
+- residual correction packets,
+- overlap / commutation consistency,
+- value-per-cost routing,
+- exact greedy / exact sampling inference semantics,
+- and the dense-teacher $\rightarrow$ sparse-event-student path for the full NHC-like version.
+
+---
+
+# Writeup I — Formal theory and best-form specification
+
+## 1. Executive summary
+
+The best formal version of the idea is:
+
+> A causal transformer is augmented with a **depth-time latent hierarchy**.  
+> Each bucket learns:
+> 1. a **horizontal token-advance operator** for cheap local speculative rollouts,
+> 2. a **vertical transport operator** for predicting the next bucket’s latent,
+> 3. a **compressed residual packet** for the part of the upper-bucket latent not already explained by the lower bucket,
+> 4. and **routing heads** that estimate the marginal value of more depth for the current token and for future tokens.
+
+This yields three increasingly ambitious stages:
+
+- **Stage A**: bucketed self-drafting on a dense transformer.
+- **Stage B**: dense transformer + learned residual-value routing + compressed residual packets.
+- **Stage C**: sparse event-driven upper hierarchy, trained by distillation from the dense Stage B teacher.
+
+The dense Stage A/B system is the most plausible near-term contribution.  
+Stage C is the high-upside modern neural-history-compressor version.
+
+---
+
+## 2. Notation
+
+Let $x_{1:T}$ be a token sequence.
+
+Let a decoder-only transformer with $L$ layers be partitioned into $B$ contiguous depth buckets with exits
+$$
+1 \le e_1 < e_2 < \dots < e_B = L.
+$$
+
+For token position $t$ and bucket $b$:
+
+- $h_{t,b} := h_t^{(e_b)}$ is the hidden state of the newest position after bucket $b$,
+- $p_{t,b} := \mathrm{softmax}(W_U \,\mathrm{LN}(h_{t,b}))$ is the shared-head next-token distribution,
+- $u_{t,b} := P_b(\mathrm{sg}_\kappa(h_{t,b})) \in \mathbb R^{d_u}$ is the projected bucket latent.
+
+Here:
+
+- $P_b$ is a learned projector,
+- $\mathrm{sg}_\kappa$ is a stop-gradient operator with optional partial passthrough:
+$$
+\mathrm{sg}_\kappa(h) := \mathrm{sg}(h) + \kappa \big(h - \mathrm{sg}(h)\big),
+$$
+with $\kappa=0$ for full detach and small $\kappa>0$ for weak auxiliary gradient flow.
+
+The base LM objective remains
+$$
+\mathcal L_{\mathrm{LM}}
+=
+\sum_{t=1}^{T-1} \mathrm{CE}(p_{t,B}, x_{t+1}).
+$$
+
+---
+
+## 3. Dense backbone with explicit bucket exits
+
+The dense backbone remains the anchor model.
+
+A weak early-exit regularizer is recommended:
+$$
+\mathcal L_{\mathrm{exit}}
+=
+\sum_{t=1}^{T-1}\sum_{b=1}^{B-1}\eta_b\,\mathrm{CE}(p_{t,b}, x_{t+1}),
+$$
+optionally combined with KL distillation from the final layer:
+$$
+\mathcal L_{\mathrm{exitKD}}
+=
+\sum_{t=1}^{T-1}\sum_{b=1}^{B-1}\xi_b T_{\mathrm{kd}}^2
+D_{\mathrm{KL}}
+\Big(
+\mathrm{sg}(p_{t,B}^{(T_{\mathrm{kd}})})
+\;\|\;
+p_{t,b}^{(T_{\mathrm{kd}})}
+\Big).
+$$
+
+This is the LayerSkip-style ingredient that makes intermediate exits useful enough to draft from.
+
+---
+
+## 4. Horizontal dynamics: token-advance operators
+
+Each bucket learns a token-advance operator
+$$
+A_b : \mathbb R^{d_u} \times \mathbb R^{d_e} \times \mathbb R^{d_p} \to \mathbb R^{d_u}.
+$$
+
+Define rollout states:
+$$
+u_{t,b}^{(0)} := u_{t,b}.
+$$
+
+For rollout step $k \ge 0$:
+
+- the state $u_{t,b}^{(k)}$ represents prefix $x_{\le t+k}$,
+- its readout predicts token $x_{t+k+1}$:
+$$
+q_{t,b}^{(k)} := \mathrm{softmax}\!\big(W_U R_b(u_{t,b}^{(k)})\big),
+$$
+where $R_b$ maps latent space back to model-head space.
+
+The recurrence is
+$$
+u_{t,b}^{(k+1)}
+=
+A_b\!\left(
+u_{t,b}^{(k)},
+\tilde e_{t+k+1},
+\psi(t+k+1)
+\right),
+$$
+where:
+
+- $\tilde e_{t+k+1}$ is the rollout input embedding,
+- $\psi(\cdot)$ is the position / relative-step encoding.
+
+A practical training-time choice is mixed teacher forcing:
+$$
+\tilde e_{t+k+1}
+=
+\rho_n E(x_{t+k+1})
++
+(1-\rho_n)\sum_{v \in \mathrm{TopK}(q_{t,b}^{(k)})}
+\bar q_{t,b}^{(k)}(v)\,E(v),
+$$
+with $\rho_n$ annealed from $1$ toward a smaller value.
+
+### 4.1 Speculative token loss
+
+For bucket-specific horizon $K_b$:
+$$
+\mathcal L_{\mathrm{spec}}
+=
+\sum_{t,b}\sum_{k=0}^{K_b-1}
+\alpha_{b,k}\,
+\mathrm{CE}\!\big(q_{t,b}^{(k)}, x_{t+k+1}\big).
+$$
+
+Optional target-model distillation:
+$$
+\mathcal L_{\mathrm{specKD}}
+=
+\sum_{t,b}\sum_{k=0}^{K_b-1}
+\zeta_{b,k}T_{\mathrm{kd}}^2
+D_{\mathrm{KL}}
+\Big(
+\mathrm{sg}(p_{t+k,B}^{(T_{\mathrm{kd}})})
+\;\|\;
+q_{t,b}^{(k),(T_{\mathrm{kd}})}
+\Big).
+$$
+
+### 4.2 State distillation
+
+The rollout state should match the true bucket latent at the same future token position:
+$$
+\mathcal L_{\mathrm{state}}
+=
+\sum_{t,b}\sum_{k=1}^{K_b-1}
+\omega_{b,k}
+\left\|
+u_{t,b}^{(k)}
+-
+\mathrm{sg}\!\big(P_b(h_{t+k,b})\big)
+\right\|_2^2.
+$$
+
+This is the most important supervision for making $A_b$ a real dynamical model rather than just a token predictor.
+
+### 4.3 Overlap consistency
+
+Predictions for the same future token from neighboring anchors should agree:
+$$
+\mathcal L_{\mathrm{ov}}
+=
+\sum_{t,b}\sum_{k=1}^{K_b-1}
+\beta_{b,k}
+D_{\mathrm{JS}}
+\Big(
+q_{t,b}^{(k)},
+\mathrm{sg}\big[q_{t+1,b}^{(k-1)}\big]
+\Big).
+$$
+
+This is the stable version of cross-pass speculative bootstrapping.
+
+---
+
+## 5. Vertical dynamics: transport and residual correction packets
+
+This is the key Stage B improvement.
+
+Each lower bucket learns to predict the next bucket’s latent via a baseline transport map:
+$$
+\bar u_{t,b+1} := G_b(u_{t,b}).
+$$
+
+Let the dense teacher latent be
+$$
+u^\star_{t,b+1} := P_{b+1}(\mathrm{sg}(h_{t,b+1})).
+$$
+
+The unexplained vertical residual is
+$$
+\epsilon^\star_{t,b} := u^\star_{t,b+1} - G_b(u_{t,b}).
+$$
+
+Instead of sending the whole upper latent upward, bucket $b$ sends a **compressed packet**
+$$
+m_{t,b} := M_b(f_{t,b}) \in \mathbb R^{d_m},
+\qquad d_m \ll d_u,
+$$
+where $f_{t,b}$ is a feature vector built from $u_{t,b}$ and summary statistics of $p_{t,b}$.
+
+A decoder $U_b$ reconstructs the residual correction:
+$$
+\hat \epsilon_{t,b} := U_b m_{t,b},
+$$
+and the corrected upper-latent estimate is
+$$
+\tilde u_{t,b+1} := G_b(u_{t,b}) + U_b m_{t,b}.
+$$
+
+### 5.1 Vertical losses
+
+Baseline transport:
+$$
+\mathcal L_{\mathrm{vert}}
+=
+\sum_{t,b}
+\left\|
+G_b(u_{t,b}) - u^\star_{t,b+1}
+\right\|_2^2.
+$$
+
+Packet reconstruction with sparsity:
+$$
+\mathcal L_{\mathrm{pkt}}
+=
+\sum_{t,b}
+\left\|
+U_b m_{t,b} - \mathrm{sg}(\epsilon^\star_{t,b})
+\right\|_2^2
++
+\lambda_m \sum_{t,b}\|m_{t,b}\|_1.
+$$
+
+Interpretation:
+
+- $G_b(u_{t,b})$ is the predictable vertical component,
+- $m_{t,b}$ is the compressed surprise packet.
+
+This is the closest formal analogue to history compression.
+
+### 5.2 Predictive rate-distortion view
+
+The vertical objective can be viewed as a predictive rate-distortion problem:
+$$
+\mathcal J_b
+=
+\mathbb E
+\left[
+\left\|
+u^\star_{t,b+1} - G_b(u_{t,b}) - U_b m_{t,b}
+\right\|_2^2
++
+\beta \|m_{t,b}\|_1
+\right].
+$$
+
+So the model is explicitly trained to pass upward only the part of upper-level state that lower levels cannot already predict cheaply.
+
+---
+
+## 6. Oracle self-value and context-value
+
+The two routing signals should be treated as **oracle training quantities**, then approximated by learned heads for inference.
+
+### 6.1 Oracle self-value
+
+Define the marginal self-value of deeper processing:
+$$
+\Delta^{\mathrm{self}}_{t,b}
+:=
+\mathrm{CE}(p_{t,b}, x_{t+1})
+-
+\mathrm{CE}(p_{t,B}, x_{t+1}).
+$$
+
+Use the clipped, normalized form
+$$
+\bar \Delta^{\mathrm{self}}_{t,b}
+:=
+\log\!\Big(1+\max(0,\Delta^{\mathrm{self}}_{t,b})\Big).
+$$
+
+Interpretation:
+
+- high $\bar \Delta^{\mathrm{self}}_{t,b}$: more depth still matters for the current token,
+- low $\bar \Delta^{\mathrm{self}}_{t,b}$: the current token is self-settled.
+
+A learned self-value head predicts it:
+$$
+s_{t,b} := \psi_b(f_{t,b}) \approx \bar \Delta^{\mathrm{self}}_{t,b}.
+$$
+
+Loss:
+$$
+\mathcal L_{\mathrm{self}}
+=
+\sum_{t,b}
+\ell_{\mathrm{Huber}}
+\Big(
+s_{t,b},
+\bar \Delta^{\mathrm{self}}_{t,b}
+\Big).
+$$
+
+### 6.2 Oracle context-value
+
+Self-settled does not imply future-irrelevant.  
+We need a measure of how much deeper refinement of token $t$ still helps later tokens.
+
+A concrete oracle is the **freeze-after-bucket ablation**.
+
+Let $\mathcal F_{\mathrm{full}}$ be the normal dense forward.
+
+Let $\mathcal F_{\mathrm{freeze}(t,b)}$ be the modified forward in which the representation of token $t$ is frozen after bucket $b$ through all upper layers. Concretely, for layers $\ell > e_b$, after applying the layer update, overwrite position $t$ back to its bucket-$b$ exit state. Then define
+$$
+\Delta^{\mathrm{ctx}}_{t,b}(H)
+:=
+\sum_{j=1}^{H}\lambda_j
+\left[
+\ell_{t+j}\big(\mathcal F_{\mathrm{freeze}(t,b)}\big)
+-
+\ell_{t+j}\big(\mathcal F_{\mathrm{full}}\big)
+\right],
+$$
+where $\ell_s(\cdot)$ is token NLL at position $s$.
+
+Use the clipped normalized version
+$$
+\bar \Delta^{\mathrm{ctx}}_{t,b}
+:=
+\log\!\Big(1+\max(0,\Delta^{\mathrm{ctx}}_{t,b})/c_{b+1}\Big),
+$$
+where $c_{b+1}$ is the measured or proxy cost of upper computation.
+
+Interpretation:
+
+- high $\bar \Delta^{\mathrm{ctx}}_{t,b}$: current token still matters for future context if sent deeper,
+- low $\bar \Delta^{\mathrm{ctx}}_{t,b}$: safe to treat it locally.
+
+A learned context-value head predicts it:
+$$
+r_{t,b} := \phi_b(f_{t,b}) \approx \bar \Delta^{\mathrm{ctx}}_{t,b}.
+$$
+
+Loss:
+$$
+\mathcal L_{\mathrm{res}}
+=
+\sum_{t,b}
+\ell_{\mathrm{Huber}}
+\Big(
+r_{t,b},
+\bar \Delta^{\mathrm{ctx}}_{t,b}
+\Big).
+$$
+
+---
+
+## 7. Routing policy
+
+At inference, use learned heads, not oracle values.
+
+A clean three-way policy is:
+$$
+a_{t,b}=
+\begin{cases}
+\mathrm{continue}, & s_{t,b} > \tau_b^{\mathrm{self}},\\
+\mathrm{handoff}, & s_{t,b}\le \tau_b^{\mathrm{self}} \;\text{and}\; r_{t,b} > \tau_b^{\mathrm{ctx}},\\
+\mathrm{draft}, & s_{t,b}\le \tau_b^{\mathrm{self}} \;\text{and}\; r_{t,b}\le \tau_b^{\mathrm{ctx}}.
+\end{cases}
+$$
+
+Interpretation:
+
+- **continue**: the current token still needs more depth,
+- **handoff**: the current token is easy for itself but still matters for future context,
+- **draft**: the current token is both self-settled and context-safe.
+
+During training, use **soft masks** derived from oracle values:
+$$
+w^{\mathrm{draft}}_{t,b}
+=
+\sigma\!\left(\frac{\tau_b^{\mathrm{self}}-\bar\Delta^{\mathrm{self}}_{t,b}}{T_{\mathrm{self}}}\right)
+\cdot
+\sigma\!\left(\frac{\tau_b^{\mathrm{ctx}}-\bar\Delta^{\mathrm{ctx}}_{t,b}}{T_{\mathrm{ctx}}}\right),
+$$
+$$
+w^{\mathrm{handoff}}_{t,b}
+=
+\sigma\!\left(\frac{\tau_b^{\mathrm{self}}-\bar\Delta^{\mathrm{self}}_{t,b}}{T_{\mathrm{self}}}\right)
+\cdot
+\sigma\!\left(\frac{\bar\Delta^{\mathrm{ctx}}_{t,b}-\tau_b^{\mathrm{ctx}}}{T_{\mathrm{ctx}}}\right).
+$$
+
+This avoids brittle hard routing during optimization.
+
+---
+
+## 8. Commutation and path consistency
+
+The clean mathematical expression of “depth and time are partly fungible” is local commutation:
+$$
+G_b
+\Big(
+A_b(u_{t,b}, E(x_{t+1}), \psi(t+1))
+\Big)
+\approx
+A_{b+1}
+\Big(
+G_b(u_{t,b}), E(x_{t+1}), \psi(t+1)
+\Big).
+$$
+
+Loss:
+$$
+\mathcal L_{\mathrm{comm}}
+=
+\sum_{t,b}
+\left\|
+G_b\!\Big(A_b(u_{t,b}, E(x_{t+1}), \psi(t+1))\Big)
+-
+A_{b+1}\!\Big(G_b(u_{t,b}), E(x_{t+1}), \psi(t+1)\Big)
+\right\|_2^2.
+$$
+
+This should be weighted lightly.  
+Its role is geometric regularization, not primary supervision.
+
+---
+
+## 9. Stage definitions
+
+## 9.1 Stage A — Dense bucketed self-drafting
+
+Architecture:
+
+- Dense transformer unchanged.
+- Bucket exits exposed.
+- Exit losses and monotone depth dropout added.
+- At one or more bucket exits, latent rollout models $A_b$ generate future-token proposals.
+
+Semantics:
+
+- The dense backbone is still the real LM.
+- Drafting is auxiliary and speculative.
+- Exact inference is possible by standard speculative verification.
+
+Objective:
+$$
+\mathcal L_A
+=
+\mathcal L_{\mathrm{LM}}
++
+\mathcal L_{\mathrm{exit}}
++
+\mathcal L_{\mathrm{self}}
++
+\lambda_{\mathrm{spec}}\mathcal L_{\mathrm{spec}}
++
+\lambda_{\mathrm{state}}\mathcal L_{\mathrm{state}}
++
+\lambda_{\mathrm{ov}}\mathcal L_{\mathrm{ov}}
++
+\lambda_{\mathrm{comm}}\mathcal L_{\mathrm{comm}}.
+$$
+
+## 9.2 Stage B — Dense residual-value routing and packet learning
+
+Architecture:
+
+- Stage A plus vertical transport $G_b$,
+- compressed residual packets $m_{t,b}$,
+- context-value head $r_{t,b}$.
+
+Semantics:
+
+- The model still runs densely.
+- Handoff and drafting become **semantically defined** by learned value signals.
+- The system learns what should be drafted locally versus passed upward.
+
+Objective:
+$$
+\mathcal L_B
+=
+\mathcal L_A
++
+\lambda_{\mathrm{vert}}\mathcal L_{\mathrm{vert}}
++
+\lambda_{\mathrm{pkt}}\mathcal L_{\mathrm{pkt}}
++
+\lambda_{\mathrm{res}}\mathcal L_{\mathrm{res}}.
+$$
+
+This is the strongest dense-model version.
+
+## 9.3 Stage C — Event-driven upper hierarchy
+
+In Stage C, upper levels no longer run on every token. They run on a sparse event stream defined by high context-value / residual surprise.
+
+Let
+$$
+\mathcal E_b := \{t : r_{t,b} > \tau_b^{\mathrm{ctx}}\}
+=
+\{t_m^{(b)}\}_{m=1}^{M_b}.
+$$
+
+An upper event state evolves in event time:
+$$
+z_{m+1}^{(b+1)}
+=
+H_{b+1}
+\Big(
+z_m^{(b+1)},
+\big[m_{t_m^{(b)},b}; \gamma(t_m^{(b)}-t_{m-1}^{(b)})\big]
+\Big).
+$$
+
+The current event-context readout for token $t$ is
+$$
+c_{t,b+1}
+=
+R^{\mathrm{evt}}_{b+1}\big(z_{\nu_b(t)}^{(b+1)}\big),
+$$
+where $\nu_b(t)$ is the number of events up to token $t$.
+
+A sparse student can then predict from lower token-time latent and current event context:
+$$
+\hat p_t
+=
+\mathrm{softmax}
+\Big(
+W_U\,
+\mathrm{LN}\big(
+R_{\mathrm{tok}}(u_{t,b})
++
+V c_{t,b+1}
+\big)
+\Big).
+$$
+
+This is no longer a pure vanilla transformer.  
+It is a hierarchical recurrent-transformer hybrid.
+
+---
+
+## 10. Chunker-style distillation
+
+A direct modernization of Schmidhuber’s two-network chunking idea is:
+
+Train the lower bucket to predict the current upper event-context:
+$$
+\mathcal L_{\mathrm{chunk}}
+=
+\sum_{t,b}
+\left\|
+C_b(u_{t,b}) - \mathrm{sg}(c_{t,b+1})
+\right\|_2^2.
+$$
+
+Interpretation:
+
+- upper event hierarchy learns on compressed surprise streams,
+- lower bucket learns to imitate that slow latent,
+- event rate should shrink as lower levels absorb upper knowledge.
+
+This is one of the most interesting theoretical features of the full system.
+
+---
+
+## 11. Inference semantics
+
+## 11.1 Exact greedy mode
+
+Choose one active draft source per anchor:
+$$
+b_t^\star = \arg\max_b \hat U_{t,b},
+$$
+or simply fix the middle bucket initially.
+
+If routing says “draft” at bucket $b_t^\star$:
+
+1. use $u_{t,b_t^\star}$ and $A_{b_t^\star}$ to propose a block of draft tokens,
+2. verify the block with the dense target model,
+3. accept up to first mismatch,
+4. emit the verifier token at the mismatch.
+
+This is exactly greedy-equivalent to dense decoding.
+
+## 11.2 Exact sampling mode
+
+Use standard speculative correction.
+
+If draft tokens are $\hat x_1,\dots,\hat x_K$ with proposal conditionals $q_j$ and target conditionals $p_j$, accept sequentially with
+$$
+a_j = \min\left(1,\frac{p_j(\hat x_j)}{q_j(\hat x_j)}\right).
+$$
+
+On first rejection at step $j$, sample from
+$$
+r_j(x) \propto \max\big(0, p_j(x)-q_j(x)\big),
+$$
+then stop the block.
+
+This yields exact sampling from the dense target model.
+
+## 11.3 Approximate mode
+
+Faster but not exact:
+
+- shallow verification,
+- confidence-only acceptance,
+- or sparse Stage C decoding without dense teacher verification.
+
+Approximate mode should be evaluated separately.
+
+## 11.4 Important limit statement
+
+Stage A/B do **not** by themselves imply near-constant exact FLOPs in model depth.
+
+They imply:
+
+- a potentially strong **cheap internal proposal model**,
+- good exact speculative decoding behavior,
+- and in favorable regimes, lower serial cost per emitted token.
+
+Stage C is the place where true event-sparse computation can change asymptotic behavior.
+
+---
+
+## 12. Theoretical propositions
+
+## Proposition 1 — Bayes-optimal routing is value-per-cost thresholding
+
+Let $Y_{t,b}$ be the random future-loss reduction from activating upper computation rather than stopping locally, and let $c_{b+1}$ be the cost of upper computation. For objective
+$$
+\mathbb E[\text{loss} + \lambda c],
+$$
+the Bayes-optimal decision given available information $\mathcal F_{t,b}$ is:
+$$
+\text{activate upper computation iff }
+\mathbb E[Y_{t,b}\mid \mathcal F_{t,b}] > \lambda c_{b+1}.
+$$
+
+So the residual/context head should estimate **marginal value of deeper compute per cost**, not just uncertainty.
+
+### Proof sketch
+The expected difference between “activate” and “stop” is
+$$
+-\mathbb E[Y_{t,b}\mid \mathcal F_{t,b}] + \lambda c_{b+1}.
+$$
+Choose “activate” iff this is negative.
+
+---
+
+## Proposition 2 — Rollout error is bounded on locally contractive regions
+
+Suppose the teacher bucket dynamics satisfy
+$$
+u^\star_{t+1,b} = F_b(u^\star_{t,b}, x_{t+1}),
+$$
+and the learned advance model has one-step error
+$$
+\|A_b(u,x)-F_b(u,x)\| \le \varepsilon_b.
+$$
+
+If $F_b$ is $\rho_b$-Lipschitz in state:
+$$
+\|F_b(u,x)-F_b(v,x)\| \le \rho_b \|u-v\|,
+$$
+then rollout error $e_k := \|u_{t,b}^{(k)} - u^\star_{t+k,b}\|$ satisfies
+$$
+e_{k+1} \le \varepsilon_b + \rho_b e_k.
+$$
+
+Therefore
+$$
+e_k
+\le
+\varepsilon_b \sum_{j=0}^{k-1}\rho_b^j.
+$$
+
+If $\rho_b<1$,
+$$
+e_k \le \frac{\varepsilon_b}{1-\rho_b}.
+$$
+
+### Interpretation
+Predictable spans correspond to locally contractive dynamics, so speculative windows can remain stable there. Surprising spans violate contraction, so the rollout naturally collapses.
+
+---
+
+## Proposition 3 — Exact local commutation implies path independence on the depth-time lattice
+
+Assume exact horizontal and vertical consistency:
+$$
+A_b(u^\star_{t,b}, x_{t+1}) = u^\star_{t+1,b},
+\qquad
+G_b(u^\star_{t,b}) = u^\star_{t,b+1},
+$$
+and exact local commutation:
+$$
+G_b\big(A_b(u,x)\big) = A_{b+1}\big(G_b(u),x\big).
+$$
+
+Then any two monotone paths on the depth-time lattice from $(t,b)$ to $(t+k,b+\ell)$ yield the same latent.
+
+### Proof sketch
+Any monotone path can be transformed into any other by swapping adjacent horizontal and vertical moves. Exact local commutation preserves the endpoint under each swap, so all paths agree.
+
+### Interpretation
+This is the cleanest formal meaning of “depth and time are partially fungible.”
+
+---
+
+## Proposition 4 — Event hierarchies produce multiplicative compute compression if surprise rates shrink across levels
+
+Let $\rho_b$ be the event rate emitted from bucket $b$:
+$$
+\rho_b := \frac{|\mathcal E_b|}{T}.
+$$
+
+If bucket $1$ runs every token with cost $c_1$, bucket $2$ runs only on events from bucket $1$ with cost $c_2$, bucket $3$ runs only on events from bucket $2$ with cost $c_3$, etc., then expected per-token compute is approximately
+$$
+\bar C
+\approx
+c_1
++
+\rho_1 c_2
++
+\rho_1\rho_2 c_3
++\cdots.
+$$
+
+### Interpretation
+The true asymptotic payoff of the NHC-like version comes from **shrinking surprise rates**, not from self-settling alone.
+
+---
+
+## Proposition 5 — Greedy speculation is exact under block verification
+
+If a draft block is accepted only where its tokens match the dense target model’s greedy choices at each verified position, and on first mismatch the target model’s greedy token is emitted, then the resulting output sequence is exactly the same as standard dense greedy decoding.
+
+### Proof sketch
+Induct on block boundaries. Every accepted token equals the dense greedy token by verification. At first mismatch the dense greedy token is emitted. Therefore the prefix after each block matches dense greedy exactly.
+
+---
+
+## 13. What is most likely to be true in practice
+
+### Strongest near-term claim
+Stage A/B can plausibly produce:
+
+- better internal proposal quality than naive early exit,
+- good exact speculative decoding on predictable text,
+- and a more principled adaptive-compute criterion than entropy alone.
+
+### Strongest long-term claim
+If Stage C works, the architecture becomes:
+
+- a genuine multiscale event hierarchy,
+- a modern neural history compressor for autoregressive transformers,
+- and potentially a better long-context learner, not just a faster decoder.
+
+### The main uncertainty
+The crucial empirical quantity is the mass of the region
+$$
+\big\{
+(t,b):
+\bar \Delta^{\mathrm{self}}_{t,b}\ \text{small},\;
+\bar \Delta^{\mathrm{ctx}}_{t,b}\ \text{large}
+\big\}.
+$$
+
+If that region is substantial, then naive early crystallization is insufficient and Stage B is genuinely necessary.
+
+My guess is that this region is real, especially in:
+
+- code,
+- structured text,
+- templated outputs,
+- and “thinking-then-verbalizing” generation.
+
+---
+
+# Writeup II — Implementation and testing blueprint
+
+This is the coding-first plan.
+
+The design below is deliberately staged so you can start implementing immediately without overcommitting to the hardest part.
+
+---
+
+## 1. Recommended development philosophy
+
+Build in this order:
+
+1. **Instrument the dense transformer.**
+2. **Make bucket exits predictive** with exit loss + stochastic depth.
+3. **Train one drafter first**: middle bucket only.
+4. **Implement exact greedy speculative decoding** first.
+5. **Add residual-value routing and residual packets**.
+6. **Only then build the event-driven sparse student**.
+
+Do **not** start with Stage C.
+
+---
+
+## 2. Recommended default configuration
+
+For a first serious prototype:
+
+| Item | Recommendation |
+|---|---|
+| Backbone | decoder-only transformer, $24$–$32$ layers |
+| Buckets | $B=3$ |
+| Bucket exits | roughly $0.3L$, $0.7L$, $L$ |
+| Example for $L=32$ | exits at $10, 22, 32$ |
+| MVP drafter | bucket $2$ only |
+| Multi-bucket later | yes |
+| Latent dim $d_u$ | start with $d_u=d_{\text{model}}$ for MVP; compress later |
+| Packet dim $d_m$ | $64$ or $128$ |
+| Rollout horizon | MVP: $K_2=4$ |
+| Multi-bucket horizons | start with $\{K_1,K_2,K_3\}=\{1,4,2\}$, then sweep |
+| Advance core | shared GRU-like cell or gated MLP with bucket-specific LoRA |
+| Event core | GRU first, not transformer |
+| Exit regularization | shared LM head + monotone stochastic depth |
+| Training mode | dense teacher forcing first |
+| Inference mode first | exact greedy |
+
+Why bucket $2$ first: Future-Lens-style behavior suggests middle layers may be the best future-token drafters.
+
+---
+
+## 3. Code organization
+
+A practical repo layout:
+
+```text
+src/
+  models/
+    bucketed_backbone.py
+    exit_heads.py
+    advance_adapter.py
+    vertical_transport.py
+    routing_heads.py
+    event_core.py
+    speculative_decode.py
+  train/
+    stage0_diagnostics.py
+    train_stage_a.py
+    train_stage_b.py
+    train_stage_c_teacher.py
+    train_stage_c_sparse.py
+  eval/
+    metrics.py
+    benchmark_decode.py
+    oracle_context.py
+    synthetic_tasks.py
+  configs/
+    stage_a.yaml
+    stage_b.yaml
+    stage_c.yaml
+```
+
+Core modules:
+
+- `BucketedBackbone`: wraps the transformer and returns bucket-exit hidden states and logits.
+- `AdvanceAdapter`: implements $A_b$.
+- `VerticalTransport`: implements $G_b$.
+- `PacketEncoder` and `PacketDecoder`: implement $M_b$ and $U_b$.
+- `SelfValueHead` and `ContextValueHead`: predict $s_{t,b}$ and $r_{t,b}$.
+- `EventCore`: implements sparse event-time state updates.
+- `SpeculativeDecoder`: exact greedy and exact sampling.
+
+---
+
+## 4. Stage 0 — Diagnostics before training new modules
+
+This stage matters a lot.  
+Do it first.
+
+## 4.1 Instrument the backbone
+
+Modify the transformer forward to optionally return:
+
+- bucket-exit hidden states for **all positions**,
+- bucket-exit logits,
+- final logits,
+- layer-dropout masks if stochastic depth is enabled.
+
+You need:
+
+- `h_exit[b]` of shape `[batch, seq, d_model]`,
+- `logits_exit[b]` of shape `[batch, seq, vocab]`,
+- `logits_final` of shape `[batch, seq, vocab]`.
+
+## 4.2 Diagnostic 1: self-settling distribution
+
+Compute per-token per-bucket self-value:
+$$
+\Delta^{\mathrm{self}}_{t,b}
+=
+\mathrm{CE}(p_{t,b}, x_{t+1})
+-
+\mathrm{CE}(p_{t,B}, x_{t+1}).
+$$
+
+Plot:
+
+- histogram of $\Delta^{\mathrm{self}}_{t,b}$ by bucket,
+- fraction of tokens where bucket $b$ is “good enough” for thresholds like $0.05$, $0.1$, $0.2$ nats.
+
+If nothing settles early, stop and improve exit training first.
+
+## 4.3 Diagnostic 2: future information in bucket exits
+
+Freeze the backbone and train a tiny one-step latent advance model for each bucket:
+$$
+u_{t,b} \to u_{t+1,b}.
+$$
+
+Measure:
+
+- state cosine similarity,
+- one-step token accuracy,
+- horizon-$k$ token accuracy for $k=1,2,4$.
+
+This tells you whether a bucket latent is actually rollable.
+
+## 4.4 Diagnostic 3: context-value via freeze-after-bucket ablation
+
+Implement the oracle:
+
+```text
+freeze_token_after_bucket(seq, t, b):
+    run dense forward
+    for all layers above exit e_b:
+        after each layer update, overwrite hidden[:, t, :] with frozen_exit_state[:, t, :]
+    compute future losses on t+1 ... t+H
+```
+
+Then compute
+$$
+\Delta^{\mathrm{ctx}}_{t,b}(H)
+=
+\sum_{j=1}^{H}\lambda_j
+\left[
+\ell_{t+j}(\text{freeze}(t,b))
+-
+\ell_{t+j}(\text{full})
+\right].
+$$
+
+Recommended:
+
+- $H=8$ first,
+- $\lambda_j=1$ or mild decay.
+
+You do **not** need this for every token.  
+Sample a few thousand $(t,b)$ pairs from validation.
+
+Key plot:
+
+- scatter of $\Delta^{\mathrm{self}}$ vs $\Delta^{\mathrm{ctx}}$.
+
+If you see many points with low self-value but high context-value, Stage B is strongly justified.
+
+## 4.5 Diagnostic 4: bucket sweep for drafting
+
+Before training full Stage A, evaluate each bucket with a tiny probe/adapter as drafter and estimate:
+
+- one-step token accuracy,
+- exact greedy agreement with full model,
+- accepted prefix length vs horizon.
+
+If bucket $2$ dominates, keep it as the MVP drafter.
+
+---
+
+## 5. Stage A — Dense bucketed self-drafting
+
+This is the first real implementation.
+
+## 5.1 Stage A architecture
+
+Add:
+
+1. bucket projectors $P_b$,
+2. bucket readouts $R_b$,
+3. one `AdvanceAdapter` per drafting bucket,
+4. one `SelfValueHead` per drafting bucket.
+
+For the MVP, use only bucket $2$.
+
+### Recommended `AdvanceAdapter`
+
+Start with a GRU-like update:
+
+```text
+inputs: u, token_emb, relpos_emb
+concat = [LN(u), LN(token_emb), relpos_emb]
+z = sigmoid(W_z concat)
+r = sigmoid(W_r concat)
+h_tilde = tanh(W_h [r ⊙ LN(u), LN(token_emb), relpos_emb])
+u_next = u + z ⊙ (h_tilde - u)
+```
+
+Then add bucket-specific LoRA on `W_z`, `W_r`, `W_h`.
+
+This is a good first implementation because:
+
+- it is recurrent,
+- stable,
+- naturally contractive,
+- and cheap.
+
+### Projector / readout choice
+
+For the MVP:
+
+- easiest: set $d_u=d_{\text{model}}$,
+- initialize $P_b$ and $R_b$ near identity.
+
+Later:
+
+- compress to smaller $d_u$,
+- keep shared LM head.
+
+## 5.2 Stage A losses
+
+Turn on:
+
+$$
+\mathcal L_A
+=
+\mathcal L_{\mathrm{LM}}
++
+\lambda_{\mathrm{exit}}\mathcal L_{\mathrm{exit}}
++
+\lambda_{\mathrm{self}}\mathcal L_{\mathrm{self}}
++
+\lambda_{\mathrm{spec}}\mathcal L_{\mathrm{spec}}
++
+\lambda_{\mathrm{state}}\mathcal L_{\mathrm{state}}
++
+\lambda_{\mathrm{ov}}\mathcal L_{\mathrm{ov}}
++
+\lambda_{\mathrm{comm}}\mathcal L_{\mathrm{comm}}.
+$$
+
+Recommended starting ranges:
+
+- $\lambda_{\mathrm{exit}}$: small, around $0.05$–$0.1$ total contribution,
+- $\lambda_{\mathrm{spec}}$: $0.1$–$0.2$,
+- $\lambda_{\mathrm{state}}$: strong enough to matter, often around $1.0$ after normalization,
+- $\lambda_{\mathrm{ov}}$: small, around $0.02$–$0.05$,
+- $\lambda_{\mathrm{comm}}$: very small, around $0.005$–$0.02$,
+- $\lambda_{\mathrm{self}}$: small to moderate.
+
+Use horizon weights:
+$$
+\alpha_{b,k} = \alpha_b \gamma^k,
+\qquad
+\gamma \in [0.5,0.7].
+$$
+
+## 5.3 Stage A training schedule
+
+### Phase A0: exit adaptation
+
+Train only:
+
+- $\mathcal L_{\mathrm{LM}}$,
+- $\mathcal L_{\mathrm{exit}}$,
+- optional $\mathcal L_{\mathrm{exitKD}}$,
+- monotone stochastic depth.
+
+Use light stochastic depth:
+
+- for continued pretraining: max depth dropout around $0.1$,
+- for from-scratch small models: maybe $0.2$.
+
+### Phase A1: latent rollout warm start
+
+Freeze or mostly freeze the backbone.
+
+Train:
+
+- $P_b$,
+- $R_b$,
+- $A_b$,
+- self head.
+
+Use only:
+
+- $\mathcal L_{\mathrm{state}}$,
+- $\mathcal L_{\mathrm{spec}}$ with full teacher forcing,
+- $\mathcal L_{\mathrm{self}}$.
+
+Set $\rho_n=1$ initially.
+
+### Phase A2: overlap + weak commutation
+
+Add:
+
+- $\mathcal L_{\mathrm{ov}}$,
+- light $\mathcal L_{\mathrm{comm}}$.
+
+Anneal teacher forcing:
+$$
+\rho_n: 1.0 \to 0.2 \text{ or } 0.3.
+$$
+
+### Phase A3: optional joint tuning
+
+Unfreeze the backbone with low LR multiplier, e.g.:
+
+- backbone LR multiplier: $0.1$,
+- new modules LR multiplier: $1.0$.
+
+If destabilization appears, revert to detached training.
+
+## 5.4 Stage A training pseudocode
+
+```python
+def stage_a_step(batch, model, aux, cfg):
+    out = model(
+        input_ids=batch.input_ids,
+        return_bucket_hiddens=True,
+        stochastic_depth=True,
+    )
+
+    loss = lm_ce(out.logits_final[:, :-1], batch.input_ids[:, 1:])
+
+    for b in cfg.exit_buckets:
+        loss += cfg.lambda_exit * cfg.eta[b] * lm_ce(
+            out.logits_exit[b][:, :-1],
+            batch.input_ids[:, 1:],
+        )
+
+    for b in cfg.draft_buckets:
+        u0 = aux.projector[b](sg_kappa(out.h_exit[b], cfg.kappa_grad))
+        delta_self = token_ce(out.logits_exit[b], batch.input_ids) - token_ce(out.logits_final, batch.input_ids)
+        y_self = torch.log1p(torch.relu(delta_self))
+        s_pred = aux.self_head[b](features_from(u0, out.logits_exit[b]))
+        loss += cfg.lambda_self * huber(s_pred, y_self.detach())
+
+        # optional soft mask using oracle self-value
+        w_draft = torch.sigmoid((cfg.tau_self[b] - y_self.detach()) / cfg.temp_self)
+
+        u = u0
+        q = aux.readout[b](u)
+        loss += cfg.lambda_spec * masked_token_ce(q[:, :-1], batch.input_ids[:, 1:], w_draft[:, :-1]) * cfg.alpha[b][0]
+
+        for k in range(1, cfg.K[b]):
+            emb = mixed_teacher_embedding(
+                target_tokens=batch.input_ids[:, k:],
+                prev_logits=q[:, :-1],
+                rho=cfg.teacher_force_ratio,
+                embed=model.embed_tokens,
+            )
+            u = aux.advance[b](u[:, :-1], emb, relpos_index=k)
+            q = aux.readout[b](u)
+
+            target_tokens = batch.input_ids[:, k+1:]
+            target_state = aux.projector[b](out.h_exit[b][:, k:-1].detach())
+
+            loss += cfg.lambda_state * mse(u, target_state) * cfg.state_w[b][k]
+            loss += cfg.lambda_spec * masked_token_ce(q, target_tokens, w_draft[:, :-k-1]) * cfg.alpha[b][k]
+
+            if k >= 1:
+                q_prev_anchor = aux.cached_rollout_logits[b][k-1]  # or compute aligned shift
+                loss += cfg.lambda_ov * js_div(q[:, :-1], q_prev_anchor[:, 1:].detach()) * cfg.beta[b][k]
+
+    loss.backward()
+    return loss
+```
+
+The exact tensor slicing can be cleaned up, but this is the correct data flow.
+
+## 5.5 Stage A tests
+
+### Unit tests
+
+- bucket exit shapes and indexing,
+- rollout target alignment,
+- overlap loss alignment,
+- teacher-forcing mix embedding,
+- speculative decoder greedy exactness on toy examples.
+
+### Metrics
+
+Track:
+
+- final validation PPL,
+- exit PPL by bucket,
+- self-head regression error,
+- rollout state cosine by horizon,
+- token accuracy by horizon,
+- accepted greedy prefix length on validation,
+- tokens/sec for exact greedy speculation.
+
+### Stage A success criteria
+
+Rough go/no-go targets:
+
+- exit PPL improves substantially over vanilla at the draft bucket,
+- one-step rollout clearly beats a trivial linear baseline,
+- exact greedy accepted prefix length is meaningfully above $1$ on predictable domains,
+- speed/quality frontier beats “no speculation”.
+
+If not, do not move to Stage B yet.
+
+---
+
+## 6. Exact inference for Stage A/B
+
+Implement this early, at least for greedy decoding.
+
+## 6.1 Exact greedy speculative decoding
+
+Use one active draft source per anchor.
+
+MVP rule:
+
+- fixed bucket $2$,
+- speculate only if self-head says settled enough.
+
+Later rule:
+
+- choose bucket with best predicted utility.
+
+### Greedy exact pseudocode
+
+```python
+def greedy_self_spec_decode(model, aux, prefix_ids, max_new_tokens, cfg):
+    cache = model.init_kv_cache()
+    generated = list(prefix_ids)
+
+    # Prime cache on prefix
+    state = model.prefill(prefix_ids, cache=cache, return_bucket_hiddens=True)
+
+    for _ in range(max_new_tokens):
+        bucket_choice = choose_bucket(state, aux, cfg)  # fixed bucket 2 first
+        if not should_speculate(state, aux, bucket_choice, cfg):
+            token = state.logits_final[:, -1].argmax(dim=-1)
+            state = model.step(token, cache=cache, return_bucket_hiddens=True)
+            generated.append(token.item())
+            continue
+
+        # Draft block with latent rollout
+        u = aux.projector[bucket_choice](state.h_exit[bucket_choice][:, -1, :].detach())
+        draft_tokens = []
+        for k in range(cfg.K[bucket_choice]):
+            q = aux.readout[bucket_choice](u)
+            tok = q.argmax(dim=-1)
+            draft_tokens.append(tok)
+            emb = model.embed_tokens(tok)
+            u = aux.advance[bucket_choice](u, emb, relpos_index=k+1)
+
+        # Verify with dense model
+        verify_out = model.verify_block(
+            draft_tokens=torch.stack(draft_tokens, dim=1),
+            cache=cache,
+            return_all_step_logits=True,
+        )
+
+        accepted = 0
+        for j, tok in enumerate(draft_tokens):
+            if verify_out.logits[:, j, :].argmax(dim=-1).item() == tok.item():
+                generated.append(tok.item())
+                accepted += 1
+            else:
+                corr = verify_out.logits[:, j, :].argmax(dim=-1)
+                generated.append(corr.item())
+                state = model.rebuild_state_after_partial_accept(
+                    cache=cache,
+                    accepted_tokens=generated,
+                    return_bucket_hiddens=True,
+                )
+                break
+
+        if accepted == len(draft_tokens):
+            extra = verify_out.logits[:, len(draft_tokens), :].argmax(dim=-1)
+            generated.append(extra.item())
+            state = model.step(extra, cache=cache, return_bucket_hiddens=True)
+
+        if generated[-1] == cfg.eos_token_id:
+            break
+
+    return generated
+```
+
+## 6.2 Exact sampling mode
+
+Implement only after greedy works.
+
+At each proposed token step $j$:
+
+- keep proposal distribution $q_j$ from the adapter rollout,
+- get target distribution $p_j$ from dense verification,
+- accept with probability
+$$
+a_j = \min\left(1,\frac{p_j(\hat x_j)}{q_j(\hat x_j)}\right),
+$$
+- on rejection sample from
+$$
+r_j(x) \propto \max(0, p_j(x)-q_j(x)).
+$$
+
+This is standard speculative sampling.
+
+## 6.3 Important engineering note
+
+Stage A/B exact speculation with adapter rollouts does **not** share lower-layer KV caches the way LayerSkip self-spec does. That is okay. It is still exact speculative decoding with a cheap internal proposer. Just benchmark it honestly.
+
+It is also worth implementing LayerSkip-style partial-backbone self-spec as a separate baseline.
+
+---
+
+## 7. Stage B — Residual-value routing and compressed packets
+
+This is the strongest dense-model stage.
+
+## 7.1 New modules
+
+Add:
+
+- `VerticalTransport[b]`: $G_b$,
+- `PacketEncoder[b]`: $M_b$,
+- `PacketDecoder[b]`: $U_b$,
+- `ContextValueHead[b]`: $\phi_b$,
+- optional `UtilityHead[b]`.
+
+Recommended feature vector for the heads:
+
+- projected latent $u_{t,b}$ or a low-dim projection of it,
+- exit entropy,
+- max probability,
+- top-1 minus top-2 margin,
+- latent norm,
+- self-head output,
+- optional one-step rollout entropy.
+
+Do **not** feed full vocab logits directly.
+
+## 7.2 Context oracle generation
+
+This is the main extra engineering requirement.
+
+### High-fidelity oracle
+
+Use freeze-after-bucket ablation on a sampled subset:
+
+- every $N$ training steps or on a side job,
+- sample $M$ positions from a batch,
+- compute $\Delta^{\mathrm{ctx}}_{t,b}(H)$.
+
+Store tuples:
+```text
+(features_t_b, delta_ctx_t_b)
+```
+in a replay buffer.
+
+### Medium-cost oracle
+
+If freeze-ablation is too expensive, use gradient influence:
+$$
+\Gamma_{t,b}
+=
+\sum_{j=1}^{H}
+\left\|
+\frac{\partial \ell_{t+j}}{\partial h_{t,b}}
+\right\|_2^2.
+$$
+
+This is a weaker but cheaper proxy.
+
+### Cheap proxy
+
+Use verifier disagreement / overlap inconsistency:
+- if draft proposals from bucket $b$ frequently fail when self-value is low, residual/context value is probably high.
+
+Recommended workflow:
+
+1. start with cheap proxy or small sampled freeze-ablation,
+2. validate correlation with better oracle on a held-out set,
+3. upgrade if necessary.
+
+## 7.3 Stage B losses
+
+Use:
+$$
+\mathcal L_B
+=
+\mathcal L_A
++
+\lambda_{\mathrm{vert}}\mathcal L_{\mathrm{vert}}
++
+\lambda_{\mathrm{pkt}}\mathcal L_{\mathrm{pkt}}
++
+\lambda_{\mathrm{res}}\mathcal L_{\mathrm{res}}.
+$$
+
+Recommended additions:
+
+- initialize packet decoder $U_b$ near zero,
+- initialize packet encoder biases near zero,
+- use stronger packet sparsity on tokens with low oracle context-value.
+
+A useful masked version is:
+$$
+\mathcal L_{\mathrm{pkt}}
+=
+\sum_{t,b}
+w^{\mathrm{handoff}}_{t,b}
+\left\|
+U_b m_{t,b}-\epsilon^\star_{t,b}
+\right\|_2^2
++
+\lambda_m
+\sum_{t,b}
+w^{\mathrm{draft}}_{t,b}\|m_{t,b}\|_1.
+$$
+
+This says:
+
+- when handoff is needed, packets should reconstruct residuals,
+- when drafting is safe, packets should collapse toward zero.
+
+## 7.4 Stage B training schedule
+
+### Phase B0: freeze teacher backbone or keep low LR
+
+Start from the best Stage A checkpoint.
+
+### Phase B1: train transport and packets on dense teacher states
+
+Train $G_b$, $M_b$, $U_b$, and residual head on frozen or low-LR backbone.
+
+### Phase B2: soft routing masks
+
+Use oracle-derived soft masks:
+
+- $w^{\mathrm{draft}}$ for speculative losses,
+- $w^{\mathrm{handoff}}$ for packet losses.
+
+### Phase B3: blend oracle and predicted routing
+
+Gradually replace oracle masks by predicted masks:
+$$
+w = \lambda_{\mathrm{oracle}} w_{\mathrm{oracle}} + (1-\lambda_{\mathrm{oracle}}) w_{\mathrm{pred}}.
+$$
+
+Anneal $\lambda_{\mathrm{oracle}}$ downward.
+
+## 7.5 Utility head for choosing the drafter
+
+This is optional but recommended after Stage B stabilizes.
+
+Define the exact greedy accepted-prefix target on validation or teacher-forced blocks:
+$$
+A_{t,b}(K_b) := \text{accepted draft length under exact verification}.
+$$
+
+Train a utility head to predict
+$$
+U_{t,b} \approx \frac{A_{t,b}(K_b)}{c_b^{\mathrm{draft}} + c^{\mathrm{verify}}}.
+$$
+
+At inference choose
+$$
+b_t^\star = \arg\max_b U_{t,b},
+$$
+or choose “no draft” if all predicted utilities are poor.
+
+This is better than hard-coding the drafter forever.
+
+## 7.6 Stage B tests
+
+Track:
+
+- residual-head AUROC / calibration against context oracle,
+- packet sparsity,
+- vertical transport MSE,
+- accepted prefix length stratified by residual head quantiles,
+- exact greedy speedup-quality curve.
+
+The most important plot:
+
+- accepted prefix length vs residual-head decile, conditioned on low self-value.
+
+If low predicted residual strongly correlates with successful speculation, Stage B is doing the right thing.
+
+### Stage B success criteria
+
+Reasonable go/no-go signs:
+
+- residual head clearly predicts speculation failure cases,
+- Stage B dominates Stage A in throughput at equal exact quality,
+- packets are sparse and interpretable in norm distribution,
+- middle bucket still often wins as drafter, but routing is cleaner.
+
+---
+
+## 8. Stage C — Event-driven upper hierarchy
+
+This stage should be done in two sub-stages:
+
+- **C1**: dense-teacher event-model distillation,
+- **C2**: actual sparse student.
+
+Do not jump directly to C2.
+
+## 8.1 Stage C1 — Train an event model against the dense teacher
+
+### Event stream definition
+
+Use oracle or predicted residual thresholds:
+$$
+\mathcal E_b = \{t : r_{t,b} > \tau_b^{\mathrm{ctx}}\}.
+$$
+
+For each event, form packet input:
+$$
+\chi_m = [m_{t_m,b}; \gamma(t_m-t_{m-1})].
+$$
+
+### Event core
+
+Start with a GRU:
+$$
+z_{m+1} = \mathrm{GRU}(z_m, \chi_m).
+$$
+
+Broadcast the current event context to token time:
+$$
+c_t = R^{\mathrm{evt}}(z_{\nu(t)}).
+$$
+
+### Targets
+
+Distill event context to predict the dense top-bucket latent or dense final logits.
+
+Recommended losses:
+
+- event-state latent distillation:
+$$
+\mathcal L_{\mathrm{evtstate}}
+=
+\sum_t
+\left\|
+R^{\mathrm{evt}}(z_{\nu(t)})
+-
+\mathrm{sg}(u^\star_{t,B})
+\right\|_2^2,
+$$
+- token-logit KD from dense teacher:
+$$
+\mathcal L_{\mathrm{KD}}
+=
+\sum_t
+T_{\mathrm{kd}}^2
+D_{\mathrm{KL}}
+\Big(
+\mathrm{sg}(p^{\mathrm{teacher},(T_{\mathrm{kd}})}_t)
+\;\|\;
+p^{\mathrm{event},(T_{\mathrm{kd}})}_t
+\Big),
+$$
+- chunk distillation:
+$$
+\mathcal L_{\mathrm{chunk}}
+=
+\sum_t
+\left\|
+C_b(u_{t,b}) - \mathrm{sg}(c_t)
+\right\|_2^2.
+$$
+
+### Event-conditioned token prediction
+
+Start simple:
+$$
+p_t^{\mathrm{event}}
+=
+\mathrm{softmax}
+\Big(
+W_U\,\mathrm{LN}\big(
+R_{\mathrm{tok}}(u_{t,b}) + V c_t
+\big)
+\Big).
+$$
+
+Do not inject event context into all lower layers initially.  
+Additive conditioning at the head is enough for a first pass.
+
+## 8.2 Stage C2 — Sparse student model
+
+Now replace the dense top bucket with the event model.
+
+Recommended architecture:
+
+- bucket $1$ and bucket $2$ remain dense token-time transformer layers,
+- bucket $3$ dense transformer is removed,
+- an `EventCore` plus event-conditioned final head replaces it.
+
+Generation loop:
+
+1. run lower dense buckets every token,
+2. compute residual gate,
+3. if event fires, update event state,
+4. combine lower latent + current event context for final logits,
+5. use lower bucket drafter conditioned on event context for speculation.
+
+This is the first stage with **actual sparse upper computation**.
+
+## 8.3 Stage C training sequence
+
+1. train Stage B dense teacher,
+2. freeze teacher,
+3. train event student with KD + event-state loss + LM loss,
+4. unfreeze lightly and fine-tune sparse student end-to-end,
+5. optionally turn on event-rate penalty.
+
+Optional event-rate penalty:
+$$
+\mathcal L_{\mathrm{evtbudget}}
+=
+\beta \sum_t \pi_t^{\mathrm{event}}.
+$$
+
+## 8.4 Stage C tests
+
+You need both synthetic and natural evaluations.
+
+### Synthetic tasks
+
+Use at least one history-compression-style task:
+
+- initial-symbol then long deterministic filler then delayed dependency,
+- repeated predictable spans with rare switches,
+- long-gap algorithmic tasks with sparse informative events.
+
+Why: Stage C should shine there if it is real.
+
+### Natural tasks
+
+Evaluate on:
+
+- general prose,
+- code,
+- low-entropy templated generation,
+- maybe dialogue.
+
+### Metrics
+
+Track:
+
+- sparse student PPL vs dense teacher PPL,
+- event rate,
+- event gap distribution,
+- packet norm sparsity,
+- long-range task accuracy,
+- speedup and wall-clock.
+
+### Stage C success criteria
+
+Good signs:
+
+- event rates shrink substantially below token rate,
+- sparse student stays reasonably close to dense teacher quality,
+- synthetic sparse-surprise tasks improve or remain strong,
+- event context materially helps lower-bucket drafting.
+
+If event rate does not shrink, or student quality collapses, Stage C is not yet working.
+
+---
+
+## 9. Exact testing plan by stage
+
+## 9.1 Benchmarks
+
+Use a pyramid of tasks:
+
+### Cheap iteration
+- `TinyStories` or similar,
+- `WikiText-103`,
+- a small Python/code subset.
+
+### Higher-value evaluation
+- larger web-text subset,
+- code completion benchmarks,
+- a structured low-entropy benchmark.
+
+### Synthetic event tests
+- NHC-style lag benchmark,
+- rare-switch process,
+- deterministic filler with delayed dependency.
+
+## 9.2 Ablation matrix
+
+You should compare at least:
+
+1. dense baseline transformer,
+2. dense + exit loss + depth dropout only,
+3. Stage A with fixed middle-bucket drafter,
+4. Stage A with utility-based bucket choice,
+5. Stage B without packets,
+6. Stage B with packets but no residual head,
+7. full Stage B,
+8. Stage C dense event-distillation only,
+9. Stage C sparse student.
+
+And baselines:
+
+- LayerSkip-style self-speculation,
+- fixed-horizon final-layer MTP,
+- if feasible, a small external draft model.
+
+## 9.3 Primary metrics
+
+### Quality
+- validation PPL,
+- task metrics,
+- exact greedy identity to dense model for exact mode,
+- exact sampling checks on toy distributions.
+
+### Proposal quality
+- top-1 accuracy by bucket and horizon,
+- accepted prefix length,
+- agreement with dense target.
+
+### Routing quality
+- self-head calibration,
+- residual-head AUROC / ECE,
+- accepted prefix conditioned on residual quantiles.
+
+### Efficiency
+- wall-clock tokens/sec,
+- full-model verify passes per generated token,
+- average accepted tokens per block,
+- GPU memory.
+
+### Event hierarchy
+- event rate per bucket,
+- event-gap entropy,
+- sparse student quality vs dense teacher.
+
+---
+
+## 10. Practical details that will save time
+
+## 10.1 Start with one drafter bucket
+
+For code simplicity, start with:
+
+- bucket $2$ only,
+- horizon $K=4$,
+- exact greedy only.
+
+If that works, add bucket sweep / utility head.
+
+## 10.2 Subsample auxiliary positions
+
+Do **not** compute all auxiliary losses on all positions at first.
+
+Recommended:
+
+- auxiliary rollout losses on $25\%$ of token positions,
+- context oracle on $1\%$ or less.
+
+This cuts cost a lot.
+
+## 10.3 Keep backbone gradients conservative
+
+For pretrained models:
+
+- first train new modules on detached hidden states,
+- later allow weak gradient flow with $\kappa \in [0.02, 0.1]$ if helpful.
+
+## 10.4 Calibrate thresholds on validation, not training
+
+Choose $\tau^{\mathrm{self}}$ and $\tau^{\mathrm{ctx}}$ by maximizing measured utility:
+
+- for exact mode: maximize throughput subject to exact quality,
+- for approximate mode: tune the speed-quality frontier.
+
+## 10.5 Don’t assume deeper buckets should draft farther
+
+Empirically sweep horizons by bucket.  
+A very plausible outcome is:
+
+- bucket $1$: not useful,
+- bucket $2$: best drafter,
+- bucket $3$: mostly verifier / residual resolver.
+
+---
+
+## 11. Suggested milestone order
+
+### Milestone 1
+- bucket exits,
+- exit losses,
+- depth dropout,
+- dashboard of self-settling.
+
+### Milestone 2
+- one middle-bucket `AdvanceAdapter`,
+- state loss + speculative loss,
+- exact greedy speculative decoding.
+
+### Milestone 3
+- self head,
+- threshold sweep,
+- throughput benchmark.
+
+### Milestone 4
+- context oracle job,
+- residual head,
+- vertical transport,
+- packet learning.
+
+### Milestone 5
+- full Stage B routing,
+- utility head,
+- bucket choice.
+
+### Milestone 6
+- event core teacher distillation.
+
+### Milestone 7
+- sparse event student.
+
+If I were actually coding this, I would not move past Milestone 4 until I had convincing evidence that residual/context value is real and predictable.
+
+---
+
+## 12. Debugging guide
+
+## Symptom: Stage A rollout predicts next token but state loss stays poor
+Likely causes:
+
+- `A_b` is too weak,
+- indexing mismatch in state targets,
+- teacher forcing schedule annealed too fast.
+
+Fixes:
+
+- verify $u_{t,b}^{(k)}$ aligns with target $P_b(h_{t+k,b})$,
+- increase state-loss weight,
+- keep $\rho_n$ high longer.
+
+## Symptom: exact speculation yields little or no accepted prefix
+Likely causes:
+
+- bucket exits not predictive enough,
+- drafter bucket wrong,
+- training objective optimized CE to truth but not target-model agreement.
+
+Fixes:
+
+- improve exit training,
+- sweep bucket choice,
+- add small KL-to-dense future logits.
+
+## Symptom: residual head predicts noise
+Likely causes:
+
+- context oracle too noisy,
+- features too weak,
+- not enough sampled labels.
+
+Fixes:
+
+- use freeze-after-bucket oracle on more validation points,
+- add self-head output and rollout entropy as features,
+- normalize labels with `log1p`.
+
+## Symptom: packets never go sparse
+Likely causes:
+
+- packet decoder initialized too strong,
+- no L1 pressure,
+- vertical transport too weak so packets carry everything.
+
+Fixes:
+
+- initialize packet decoder near zero,
+- increase L1,
+- strengthen vertical transport training first.
+
+## Symptom: Stage C student quality collapses
+Likely causes:
+
+- event stream too sparse too early,
+- event core too weak,
+- no KD from dense teacher.
+
+Fixes:
+
+- use oracle events first,
+- increase event core hidden size,
+- add stronger KD and event-state losses,
+- reduce event penalty.
+
+---
+
+## 13. What I would actually build first
+
+If you want the shortest path to something real:
+
+### Version 1
+- dense backbone,
+- 3 bucket exits,
+- exit losses + depth dropout,
+- **only bucket 2** drafter,
+- state/spec/overlap losses,
+- exact greedy speculative decoding,
+- self head only.
+
+### Version 2
+- add context oracle,
+- add residual head,
+- only use it to decide “draft or don’t draft”.
+
+### Version 3
+- add transport + packets,
+- train residual compression semantics.
+
+### Version 4
+- event core student distilled from dense teacher.
+
+That progression is scientifically clean and engineering-feasible.
+
+---
+
+## 14. Final practical assessment
+
+If I had to rank what is most likely to pay off:
+
+1. **Stage A with a middle-bucket drafter**: very plausible.
+2. **Stage B with residual/context routing**: strongest likely paper.
+3. **Stage C sparse event hierarchy**: highest upside, highest risk.
+
+So the best concrete plan is:
+
+- prove Stage A works,
+- prove Stage B adds value specifically because “easy for self” is not the same as “future-irrelevant,”
+- then attempt Stage C as the real modern NHC extension.
+

@@ -7,3 +7,5 @@ setuptools
 typing-extensions==4.15.0
 datasets
 tiktoken
+transformers
+wandb
