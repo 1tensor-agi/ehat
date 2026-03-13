@@ -22,6 +22,13 @@ class BucketedTransformerOutput:
     layer_drop_mask: dict[int, bool] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class FreezeAfterBucketBatch:
+    positions: torch.Tensor
+    buckets: torch.Tensor
+    hidden_states: torch.Tensor
+
+
 @dataclass
 class BucketedGPTConfig:
     block_size: int = 1024
@@ -328,12 +335,28 @@ class BucketedGPT(nn.Module):
         return_exit_logits: bool = False,
         stochastic_depth: bool = False,
         stop_at_layer: Optional[int] = None,
+        freeze_after_bucket: Optional[FreezeAfterBucketBatch] = None,
+        bucket_hidden_layers: Optional[tuple[int, ...]] = None,
+        exit_logit_layers: Optional[tuple[int, ...]] = None,
     ) -> BucketedTransformerOutput:
         batch_size, seq_len = input_ids.shape
         if seq_len > self.config.block_size:
             raise ValueError(
                 f"Sequence length {seq_len} exceeds block size {self.config.block_size}"
             )
+        if freeze_after_bucket is not None:
+            if freeze_after_bucket.positions.shape != (batch_size,):
+                raise ValueError("freeze_after_bucket.positions must have shape [batch]")
+            if freeze_after_bucket.buckets.shape != (batch_size,):
+                raise ValueError("freeze_after_bucket.buckets must have shape [batch]")
+            if freeze_after_bucket.hidden_states.shape != (batch_size, self.config.n_embd):
+                raise ValueError(
+                    "freeze_after_bucket.hidden_states must have shape [batch, n_embd]"
+                )
+            if (freeze_after_bucket.positions < 0).any() or (
+                freeze_after_bucket.positions >= seq_len
+            ).any():
+                raise ValueError("freeze_after_bucket.positions contains an out-of-range index")
 
         x = self.transformer["wte"](input_ids)
         if self.config.position_embedding_type == "learned":
@@ -344,16 +367,29 @@ class BucketedGPT(nn.Module):
         exit_hidden_states: dict[int, torch.Tensor] = {}
         exit_logits: dict[int, torch.Tensor] = {}
         layer_drop_mask: dict[int, bool] = {}
+        hidden_layer_set = (
+            set(bucket_hidden_layers) if bucket_hidden_layers is not None else set(self.bucket_exits)
+        )
+        exit_logit_layer_set = (
+            set(exit_logit_layers) if exit_logit_layers is not None else set(self.bucket_exits)
+        )
 
         for layer_idx, block in enumerate(self.transformer["h"], start=1):
             layer_drop_mask[layer_idx] = (
                 stochastic_depth and self.training and block.drop_prob > 0.0
             )
             x = block(x, stochastic_depth=stochastic_depth)
+            if freeze_after_bucket is not None:
+                active = freeze_after_bucket.buckets < layer_idx
+                if active.any():
+                    batch_indices = active.nonzero(as_tuple=False).squeeze(-1)
+                    x[batch_indices, freeze_after_bucket.positions[batch_indices]] = (
+                        freeze_after_bucket.hidden_states[batch_indices].to(dtype=x.dtype)
+                    )
             if layer_idx in self.bucket_exits:
-                if return_bucket_hiddens:
+                if return_bucket_hiddens and layer_idx in hidden_layer_set:
                     exit_hidden_states[layer_idx] = x
-                if return_exit_logits:
+                if return_exit_logits and layer_idx in exit_logit_layer_set:
                     exit_logits[layer_idx] = self._project_logits(x)
             if stop_at_layer is not None and layer_idx >= stop_at_layer:
                 break

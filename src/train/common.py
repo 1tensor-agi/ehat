@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import glob
 import os
+from dataclasses import dataclass
 from dataclasses import asdict, is_dataclass
 from typing import Any, Optional
 
@@ -9,6 +10,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from src.eval import compute_context_oracle_at_positions, sample_context_positions
 from src.optim import Muon
 
 
@@ -250,3 +252,173 @@ def _serialize_config(config: dict[str, Any]) -> dict[str, Any]:
         else:
             serialized[key] = value
     return serialized
+
+
+@dataclass
+class _ReplayBucket:
+    features: torch.Tensor
+    targets: torch.Tensor
+    size: int = 0
+    ptr: int = 0
+
+
+class ContextOracleReplayBuffer:
+    def __init__(
+        self,
+        buckets: tuple[int, ...],
+        feature_dim: int,
+        capacity: int,
+        *,
+        pin_memory: bool = False,
+    ) -> None:
+        if capacity <= 0:
+            raise ValueError("ContextOracleReplayBuffer capacity must be positive")
+        self.capacity = capacity
+        self.feature_dim = feature_dim
+        self.pin_memory = pin_memory
+        self.storage = {
+            bucket: _ReplayBucket(
+                features=torch.empty(
+                    (capacity, feature_dim),
+                    dtype=torch.float32,
+                    pin_memory=pin_memory,
+                ),
+                targets=torch.empty(
+                    (capacity,),
+                    dtype=torch.float32,
+                    pin_memory=pin_memory,
+                ),
+            )
+            for bucket in buckets
+        }
+
+    def add(
+        self,
+        bucket: int,
+        features: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> int:
+        if bucket not in self.storage:
+            return 0
+        if features.numel() == 0:
+            return 0
+        if features.ndim != 2 or features.size(1) != self.feature_dim:
+            raise ValueError("Replay features have unexpected shape")
+        if targets.ndim != 1 or targets.size(0) != features.size(0):
+            raise ValueError("Replay targets must match feature rows")
+        slot = self.storage[bucket]
+        n = min(features.size(0), self.capacity)
+        features = features[-n:]
+        targets = targets[-n:]
+        end = slot.ptr + n
+        if end <= self.capacity:
+            slot.features[slot.ptr:end].copy_(features, non_blocking=False)
+            slot.targets[slot.ptr:end].copy_(targets, non_blocking=False)
+        else:
+            first = self.capacity - slot.ptr
+            slot.features[slot.ptr:].copy_(features[:first], non_blocking=False)
+            slot.targets[slot.ptr:].copy_(targets[:first], non_blocking=False)
+            remain = n - first
+            slot.features[:remain].copy_(features[first:], non_blocking=False)
+            slot.targets[:remain].copy_(targets[first:], non_blocking=False)
+        slot.ptr = (slot.ptr + n) % self.capacity
+        slot.size = min(slot.size + n, self.capacity)
+        return n
+
+    def sample(
+        self,
+        bucket: int,
+        batch_size: int,
+        device: torch.device,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if bucket not in self.storage or batch_size <= 0:
+            return None
+        slot = self.storage[bucket]
+        if slot.size == 0:
+            return None
+        sample_n = min(batch_size, slot.size)
+        indices = torch.randint(0, slot.size, (sample_n,))
+        features = slot.features[indices].to(device=device, non_blocking=self.pin_memory)
+        targets = slot.targets[indices].to(device=device, non_blocking=self.pin_memory)
+        return features, targets
+
+    def sizes(self) -> dict[int, int]:
+        return {bucket: slot.size for bucket, slot in self.storage.items()}
+
+
+@torch.no_grad()
+def refresh_context_oracle_replay(
+    model,
+    outputs,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    replay_buffer: ContextOracleReplayBuffer,
+    *,
+    sample_fraction: float,
+    max_samples: int,
+    horizon: int,
+    gamma: float,
+    chunk_size: int,
+) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    if sample_fraction <= 0.0 or max_samples == 0:
+        return metrics
+    for lower, _upper in model.vertical_pairs:
+        features = outputs.feature_tensors.get(lower)
+        if features is None:
+            continue
+        batch_indices, positions = sample_context_positions(
+            targets,
+            sample_fraction=sample_fraction,
+            max_samples=max_samples,
+        )
+        if batch_indices.numel() == 0:
+            continue
+        values = compute_context_oracle_at_positions(
+            model.backbone,
+            input_ids,
+            targets,
+            outputs.backbone,
+            bucket=lower,
+            batch_indices=batch_indices,
+            positions=positions,
+            horizon=horizon,
+            gamma=gamma,
+            chunk_size=chunk_size,
+        )
+        count = replay_buffer.add(
+            lower,
+            features[batch_indices, positions].detach().float().cpu(),
+            values.detach().float().cpu(),
+        )
+        metrics[f"ctx_replay_added_b{lower}"] = float(count)
+        metrics[f"ctx_replay_size_b{lower}"] = float(replay_buffer.sizes()[lower])
+    return metrics
+
+
+def compute_context_replay_loss(
+    model,
+    replay_buffer: ContextOracleReplayBuffer,
+    *,
+    batch_size: int,
+    device: torch.device,
+) -> tuple[Optional[torch.Tensor], dict[str, float]]:
+    if batch_size <= 0:
+        return None, {}
+    losses = []
+    metrics: dict[str, float] = {}
+    for lower, _upper in model.vertical_pairs:
+        if str(lower) not in model.context_heads:
+            continue
+        sample = replay_buffer.sample(lower, batch_size, device)
+        if sample is None:
+            continue
+        features, targets = sample
+        prediction = model.context_heads[str(lower)](features)
+        loss = torch.nn.functional.huber_loss(prediction, targets)
+        losses.append(loss)
+        metrics[f"loss_ctx_replay_b{lower}"] = float(loss.detach())
+        metrics[f"ctx_replay_size_b{lower}"] = float(replay_buffer.sizes()[lower])
+    if not losses:
+        return None, metrics
+    return torch.stack(losses).mean(), metrics

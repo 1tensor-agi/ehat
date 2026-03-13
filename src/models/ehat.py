@@ -249,7 +249,30 @@ class EHATModelConfig:
 class RolloutSequence:
     latents: list[torch.Tensor] = field(default_factory=list)
     logits: list[torch.Tensor] = field(default_factory=list)
-    hidden_states: list[torch.Tensor] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class EHATForwardPlan:
+    bucket_hidden_layers: tuple[int, ...] = ()
+    exit_logit_layers: tuple[int, ...] = ()
+    rollout_buckets: tuple[int, ...] = ()
+    feature_buckets: tuple[int, ...] = ()
+    transport_pairs: tuple[tuple[int, int], ...] = ()
+    packet_pairs: tuple[tuple[int, int], ...] = ()
+    context_buckets: tuple[int, ...] = ()
+    active_draft_buckets: tuple[int, ...] = ()
+    compute_self_values: bool = False
+    compute_utility_values: bool = False
+    compute_event_core: bool = False
+    compute_mtp: bool = False
+
+    @property
+    def needs_bucket_hiddens(self) -> bool:
+        return bool(self.bucket_hidden_layers)
+
+    @property
+    def needs_exit_logits(self) -> bool:
+        return bool(self.exit_logit_layers)
 
 
 @dataclass
@@ -339,10 +362,87 @@ class EHATModel(nn.Module):
         )
         nn.init.zeros_(self.chunk_projector[-1].bias)
         self.mtp_head = MTPHead(self.model_dim, config.mtp_horizon)
+        self.runtime_plan = EHATForwardPlan(
+            bucket_hidden_layers=self.bucket_exits,
+            exit_logit_layers=self.bucket_exits,
+            rollout_buckets=self.draft_buckets,
+            feature_buckets=tuple(lower for lower, _ in self.vertical_pairs) + self.draft_buckets,
+            transport_pairs=tuple(self.vertical_pairs),
+            packet_pairs=tuple(self.vertical_pairs),
+            context_buckets=tuple(lower for lower, _ in self.vertical_pairs),
+            active_draft_buckets=self.draft_buckets,
+            compute_self_values=True,
+            compute_utility_values=True,
+            compute_event_core=bool(self.vertical_pairs),
+            compute_mtp=config.mtp_horizon > 0,
+        )
 
     @staticmethod
     def _pair_key(lower: int, upper: int) -> str:
         return f"{lower}->{upper}"
+
+    def make_forward_plan(self, ablation) -> EHATForwardPlan:
+        active_draft_buckets = (
+            self.draft_buckets
+            if ablation.utility_based_bucket_choice
+            else (self.config.event_lower_bucket,)
+        )
+        bucket_hidden_layers = set()
+        exit_logit_layers = set()
+        feature_buckets = set()
+        transport_pairs: tuple[tuple[int, int], ...] = ()
+        packet_pairs: tuple[tuple[int, int], ...] = ()
+        context_buckets: tuple[int, ...] = ()
+
+        if ablation.enable_exit_loss:
+            exit_logit_layers.update(self.bucket_exits)
+
+        if ablation.enable_stage_a or ablation.enable_stage_b or ablation.enable_stage_c:
+            bucket_hidden_layers.update(active_draft_buckets)
+            exit_logit_layers.update(active_draft_buckets)
+            feature_buckets.update(active_draft_buckets)
+
+        if ablation.enable_stage_b or ablation.enable_stage_c:
+            transport_pairs = tuple(self.vertical_pairs)
+            packet_pairs = (
+                tuple(self.vertical_pairs)
+                if ablation.enable_packets or ablation.enable_stage_c
+                else ()
+            )
+            context_buckets = (
+                tuple(lower for lower, _ in self.vertical_pairs)
+                if ablation.enable_context_head or ablation.enable_stage_c
+                else ()
+            )
+            for lower, upper in self.vertical_pairs:
+                bucket_hidden_layers.add(lower)
+                bucket_hidden_layers.add(upper)
+                exit_logit_layers.add(lower)
+                feature_buckets.add(lower)
+
+        if ablation.enable_stage_c:
+            bucket_hidden_layers.add(self.bucket_exits[-1])
+            bucket_hidden_layers.add(self.config.event_lower_bucket)
+            feature_buckets.add(self.config.event_lower_bucket)
+
+        return EHATForwardPlan(
+            bucket_hidden_layers=tuple(sorted(bucket_hidden_layers)),
+            exit_logit_layers=tuple(sorted(exit_logit_layers)),
+            rollout_buckets=tuple(active_draft_buckets),
+            feature_buckets=tuple(sorted(feature_buckets)),
+            transport_pairs=transport_pairs,
+            packet_pairs=packet_pairs,
+            context_buckets=context_buckets,
+            active_draft_buckets=tuple(active_draft_buckets),
+            compute_self_values=ablation.enable_stage_a or ablation.enable_stage_b or ablation.enable_stage_c,
+            compute_utility_values=ablation.enable_utility_head,
+            compute_event_core=ablation.enable_stage_c,
+            compute_mtp=ablation.enable_mtp_baseline,
+        )
+
+    def configure_runtime(self, ablation) -> EHATForwardPlan:
+        self.runtime_plan = self.make_forward_plan(ablation)
+        return self.runtime_plan
 
     def build_features(
         self,
@@ -357,9 +457,15 @@ class EHATModel(nn.Module):
         latent_norm = latent.norm(dim=-1, keepdim=True)
         return torch.cat([latent, entropy, max_prob, margin, latent_norm], dim=-1)
 
-    def project_latents(self, backbone_out: BucketedTransformerOutput) -> dict[int, torch.Tensor]:
+    def project_latents(
+        self,
+        backbone_out: BucketedTransformerOutput,
+        buckets: tuple[int, ...],
+    ) -> dict[int, torch.Tensor]:
         latents = {}
-        for bucket in self.bucket_exits:
+        for bucket in buckets:
+            if bucket not in backbone_out.exit_hidden_states:
+                continue
             key = str(bucket)
             latents[bucket] = self.projectors[key](backbone_out.exit_hidden_states[bucket])
         return latents
@@ -370,8 +476,12 @@ class EHATModel(nn.Module):
         prev_logits: torch.Tensor,
         teacher_force_ratio: float,
     ) -> torch.Tensor:
+        if target_tokens is not None and teacher_force_ratio >= 1.0:
+            return self.backbone.embed_tokens(target_tokens)
         pred_tokens = prev_logits.argmax(dim=-1)
         pred_emb = self.backbone.embed_tokens(pred_tokens)
+        if teacher_force_ratio <= 0.0 or target_tokens is None:
+            return pred_emb
         if target_tokens is None:
             return pred_emb
         teacher_emb = self.backbone.embed_tokens(target_tokens)
@@ -392,7 +502,6 @@ class EHATModel(nn.Module):
             hidden = readout(latent)
             logits = self.backbone.project_exit_logits(hidden)
             seq.latents.append(latent)
-            seq.hidden_states.append(hidden)
             seq.logits.append(logits)
             next_len = latent.size(1) - 1
             if next_len <= 0 or step + 1 >= self.config.max_horizon:
@@ -461,21 +570,35 @@ class EHATModel(nn.Module):
         teacher_force_ratio: float = 1.0,
         stochastic_depth: bool = False,
         event_threshold: Optional[float] = None,
+        forward_plan: Optional[EHATForwardPlan] = None,
     ) -> EHATForwardOutput:
+        plan = self.runtime_plan if forward_plan is None else forward_plan
         backbone_out = self.backbone(
             input_ids,
             targets,
             return_logits=True,
-            return_bucket_hiddens=True,
-            return_exit_logits=True,
+            return_bucket_hiddens=plan.needs_bucket_hiddens,
+            return_exit_logits=plan.needs_exit_logits,
             stochastic_depth=stochastic_depth,
+            bucket_hidden_layers=plan.bucket_hidden_layers,
+            exit_logit_layers=plan.exit_logit_layers,
         )
-        latents = self.project_latents(backbone_out)
+        latents = self.project_latents(backbone_out, plan.bucket_hidden_layers)
         rollout = {}
         self_values = {}
         utility_values = {}
         feature_tensors = {}
-        for bucket in self.draft_buckets:
+        for bucket in plan.feature_buckets:
+            if bucket not in latents or bucket not in backbone_out.exit_logits:
+                continue
+            feature_tensors[bucket] = self.build_features(
+                latents[bucket],
+                backbone_out.exit_logits[bucket],
+            )
+
+        for bucket in plan.rollout_buckets:
+            if bucket not in latents:
+                continue
             seq = self.rollout_bucket(
                 bucket=bucket,
                 latent0=latents[bucket],
@@ -483,34 +606,35 @@ class EHATModel(nn.Module):
                 teacher_force_ratio=teacher_force_ratio,
             )
             rollout[bucket] = seq
-            features = self.build_features(latents[bucket], backbone_out.exit_logits[bucket])
-            feature_tensors[bucket] = features
-            self_values[bucket] = self.self_heads[str(bucket)](features)
-            utility_values[bucket] = self.utility_heads[str(bucket)](features)
+            if plan.compute_self_values and bucket in feature_tensors:
+                self_values[bucket] = self.self_heads[str(bucket)](feature_tensors[bucket])
+            if plan.compute_utility_values and bucket in feature_tensors:
+                utility_values[bucket] = self.utility_heads[str(bucket)](feature_tensors[bucket])
 
         transport_predictions = {}
         packet_codes = {}
         packet_residuals = {}
         context_values = {}
-        for lower, upper in self.vertical_pairs:
+        for lower, upper in plan.transport_pairs:
+            if lower not in latents or upper not in latents:
+                continue
             pair_key = self._pair_key(lower, upper)
-            lower_features = self.build_features(
-                latents[lower],
-                backbone_out.exit_logits[lower],
-            )
             vert_pred = self.vertical_transports[pair_key](latents[lower])
-            packet_code = self.packet_encoders[pair_key](lower_features)
-            packet_resid = self.packet_decoders[pair_key](packet_code)
             transport_predictions[(lower, upper)] = vert_pred
-            packet_codes[(lower, upper)] = packet_code
-            packet_residuals[(lower, upper)] = packet_resid
-            context_values[lower] = self.context_heads[str(lower)](lower_features)
+            if (lower, upper) in plan.packet_pairs:
+                lower_features = feature_tensors[lower]
+                packet_code = self.packet_encoders[pair_key](lower_features)
+                packet_resid = self.packet_decoders[pair_key](packet_code)
+                packet_codes[(lower, upper)] = packet_code
+                packet_residuals[(lower, upper)] = packet_resid
+            if lower in plan.context_buckets:
+                context_values[lower] = self.context_heads[str(lower)](feature_tensors[lower])
 
         event_context = None
         event_mask = None
         event_logits = None
         chunk_prediction = None
-        if self.vertical_pairs:
+        if plan.compute_event_core and self.vertical_pairs:
             lower_bucket = self.config.event_lower_bucket
             next_bucket = self.bucket_exits[self.bucket_exits.index(lower_bucket) + 1]
             pair_key = (lower_bucket, next_bucket)
@@ -518,7 +642,7 @@ class EHATModel(nn.Module):
             threshold = (
                 self.config.event_threshold if event_threshold is None else event_threshold
             )
-            if event_scores is not None:
+            if event_scores is not None and pair_key in packet_codes and lower_bucket in latents:
                 event_context, event_mask = self.event_core(
                     packet_codes[pair_key],
                     event_scores,
@@ -527,7 +651,11 @@ class EHATModel(nn.Module):
                 event_logits = self.compute_event_logits(latents[lower_bucket], event_context)
                 chunk_prediction = self.chunk_projector(latents[lower_bucket])
 
-        mtp_hidden_states = self.mtp_head(backbone_out.final_hidden_state)
+        mtp_hidden_states = (
+            self.mtp_head(backbone_out.final_hidden_state)
+            if plan.compute_mtp
+            else []
+        )
         return EHATForwardOutput(
             backbone=backbone_out,
             latents=latents,

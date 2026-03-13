@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from src.eval import compute_sampled_context_oracle_map
+
 from .ablations import EHATAblationSpec
 
 
@@ -32,6 +34,11 @@ class EHATLossConfig:
     routing_temperature: float = 0.1
     draft_tau: float = 0.15
     context_tau: float = 0.15
+    context_target_mode: str = "proxy"
+    context_oracle_fraction: float = 0.0
+    context_oracle_max_samples: int = 0
+    context_oracle_horizon: int = 8
+    context_oracle_chunk_size: int = 16
 
 
 def linear_anneal(
@@ -60,6 +67,31 @@ def _mean_masked(values: torch.Tensor, mask: torch.Tensor | None = None) -> torc
         return values.mean()
     denom = mask.sum().clamp_min(1.0)
     return (values * mask).sum() / denom
+
+
+def _masked_huber_loss(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    values = F.huber_loss(prediction, target, reduction="none")
+    if mask is None:
+        return values.mean()
+    return _mean_masked(values, mask)
+
+
+def _record_metric(
+    metrics: dict[str, float],
+    enabled: bool,
+    key: str,
+    value: torch.Tensor | float,
+) -> None:
+    if not enabled:
+        return
+    if isinstance(value, torch.Tensor):
+        metrics[key] = float(value.detach())
+    else:
+        metrics[key] = float(value)
 
 
 def _js_divergence_from_logits(p_logits: torch.Tensor, q_logits: torch.Tensor) -> torch.Tensor:
@@ -114,13 +146,16 @@ def compute_proxy_context_target(
 def compute_ehat_losses(
     model,
     outputs,
+    input_ids: torch.Tensor,
     targets: torch.Tensor,
     ablation: EHATAblationSpec,
     loss_cfg: EHATLossConfig,
+    *,
+    collect_metrics: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     metrics: dict[str, float] = {}
     total = outputs.backbone.loss
-    metrics["loss_lm"] = float(outputs.backbone.loss.detach())
+    _record_metric(metrics, collect_metrics, "loss_lm", outputs.backbone.loss)
     active_draft_buckets = (
         list(model.draft_buckets)
         if ablation.utility_based_bucket_choice
@@ -139,7 +174,7 @@ def compute_ehat_losses(
         if exit_losses:
             loss_exit = torch.stack(exit_losses).mean()
             total = total + loss_cfg.lambda_exit * loss_exit
-            metrics["loss_exit"] = float(loss_exit.detach())
+            _record_metric(metrics, collect_metrics, "loss_exit", loss_exit)
 
     if ablation.enable_stage_a or ablation.enable_stage_b or ablation.enable_stage_c:
         final_ce = _token_ce(outputs.backbone.logits, targets).float()
@@ -151,7 +186,7 @@ def compute_ehat_losses(
             self_target = torch.log1p(F.relu(delta_self))
             self_loss = F.huber_loss(outputs.self_values[bucket], self_target.detach())
             total = total + loss_cfg.lambda_self * self_loss
-            metrics[f"loss_self_b{bucket}"] = float(self_loss.detach())
+            _record_metric(metrics, collect_metrics, f"loss_self_b{bucket}", self_loss)
 
             utility_target = compute_rollout_acceptance(seq.logits, outputs.backbone.logits)
             if ablation.enable_utility_head:
@@ -160,7 +195,7 @@ def compute_ehat_losses(
                     utility_target.detach() / max(len(seq.logits), 1),
                 )
                 total = total + loss_cfg.lambda_utility * utility_loss
-                metrics[f"loss_utility_b{bucket}"] = float(utility_loss.detach())
+                _record_metric(metrics, collect_metrics, f"loss_utility_b{bucket}", utility_loss)
 
             spec_losses = []
             state_losses = []
@@ -189,41 +224,92 @@ def compute_ehat_losses(
             if spec_losses:
                 spec_loss_total = torch.stack(spec_losses).sum()
                 total = total + loss_cfg.lambda_spec * spec_loss_total
-                metrics[f"loss_spec_b{bucket}"] = float(spec_loss_total.detach())
+                _record_metric(metrics, collect_metrics, f"loss_spec_b{bucket}", spec_loss_total)
             if state_losses:
                 state_loss_total = torch.stack(state_losses).sum()
                 total = total + loss_cfg.lambda_state * state_loss_total
-                metrics[f"loss_state_b{bucket}"] = float(state_loss_total.detach())
+                _record_metric(metrics, collect_metrics, f"loss_state_b{bucket}", state_loss_total)
             if overlap_losses:
                 overlap_loss_total = torch.stack(overlap_losses).sum()
                 total = total + loss_cfg.lambda_ov * overlap_loss_total
-                metrics[f"loss_ov_b{bucket}"] = float(overlap_loss_total.detach())
+                _record_metric(metrics, collect_metrics, f"loss_ov_b{bucket}", overlap_loss_total)
 
         if ablation.enable_stage_b:
+            exact_context_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            use_exact_context = (
+                loss_cfg.context_target_mode in {"oracle", "hybrid"}
+                and loss_cfg.context_oracle_fraction > 0.0
+                and loss_cfg.context_oracle_max_samples != 0
+            )
+            if use_exact_context:
+                for lower, _upper in model.vertical_pairs:
+                    exact_target, exact_mask, exact_samples = compute_sampled_context_oracle_map(
+                        model.backbone,
+                        input_ids,
+                        targets,
+                        outputs.backbone,
+                        bucket=lower,
+                        sample_fraction=loss_cfg.context_oracle_fraction,
+                        max_samples=loss_cfg.context_oracle_max_samples,
+                        horizon=loss_cfg.context_oracle_horizon,
+                        gamma=loss_cfg.context_gamma,
+                        chunk_size=loss_cfg.context_oracle_chunk_size,
+                    )
+                    exact_context_cache[lower] = (exact_target, exact_mask.float())
+                    _record_metric(metrics, collect_metrics, f"ctx_oracle_samples_b{lower}", exact_samples.values.numel())
+
             for lower, upper in model.vertical_pairs:
                 vert_pred = outputs.transport_predictions[(lower, upper)]
                 upper_target = outputs.latents[upper].detach()
                 vert_loss = F.mse_loss(vert_pred, upper_target)
                 total = total + loss_cfg.lambda_vert * vert_loss
-                metrics[f"loss_vert_{lower}_{upper}"] = float(vert_loss.detach())
+                _record_metric(metrics, collect_metrics, f"loss_vert_{lower}_{upper}", vert_loss)
 
                 if lower in outputs.rollout:
-                    context_target = compute_proxy_context_target(
+                    proxy_context_target = compute_proxy_context_target(
                         outputs.rollout[lower].logits,
                         outputs.backbone.logits,
                         targets,
                         gamma=loss_cfg.context_gamma,
                     )
                 else:
-                    context_target = final_ce.new_zeros(final_ce.shape)
+                    proxy_context_target = final_ce.new_zeros(final_ce.shape)
+
+                oracle_target, oracle_mask = exact_context_cache.get(
+                    lower,
+                    (
+                        final_ce.new_zeros(final_ce.shape),
+                        final_ce.new_zeros(final_ce.shape),
+                    ),
+                )
+                routing_target = proxy_context_target
+                context_target = proxy_context_target
+                context_mask = None
+                if loss_cfg.context_target_mode == "oracle" and lower in exact_context_cache:
+                    context_target = oracle_target
+                    context_mask = oracle_mask
+                    routing_target = torch.where(
+                        oracle_mask.bool(),
+                        oracle_target,
+                        proxy_context_target,
+                    )
+                elif loss_cfg.context_target_mode == "hybrid" and lower in exact_context_cache:
+                    context_target = torch.where(
+                        oracle_mask.bool(),
+                        oracle_target,
+                        proxy_context_target,
+                    )
+                    routing_target = context_target
 
                 if ablation.enable_context_head and lower in outputs.context_values:
-                    context_loss = F.huber_loss(
+                    context_loss = _masked_huber_loss(
                         outputs.context_values[lower],
                         context_target.detach(),
+                        context_mask,
                     )
-                    total = total + loss_cfg.lambda_res * context_loss
-                    metrics[f"loss_ctx_b{lower}"] = float(context_loss.detach())
+                    if context_mask is None or context_mask.sum() > 0:
+                        total = total + loss_cfg.lambda_res * context_loss
+                        _record_metric(metrics, collect_metrics, f"loss_ctx_b{lower}", context_loss)
 
                 if ablation.enable_packets:
                     packet = outputs.packet_codes[(lower, upper)]
@@ -231,14 +317,14 @@ def compute_ehat_losses(
                     residual_target = upper_target - vert_pred.detach()
                     packet_recon = F.mse_loss(packet_resid, residual_target)
                     total = total + loss_cfg.lambda_pkt * packet_recon
-                    metrics[f"loss_pkt_recon_{lower}_{upper}"] = float(packet_recon.detach())
+                    _record_metric(metrics, collect_metrics, f"loss_pkt_recon_{lower}_{upper}", packet_recon)
                     routing = torch.sigmoid(
-                        (context_target - loss_cfg.context_tau) / loss_cfg.routing_temperature
+                        (routing_target - loss_cfg.context_tau) / loss_cfg.routing_temperature
                     )
                     sparsity = (1.0 - routing).unsqueeze(-1) * packet.abs()
                     sparsity_loss = sparsity.mean()
                     total = total + loss_cfg.packet_l1_weight * sparsity_loss
-                    metrics[f"loss_pkt_sparse_{lower}_{upper}"] = float(sparsity_loss.detach())
+                    _record_metric(metrics, collect_metrics, f"loss_pkt_sparse_{lower}_{upper}", sparsity_loss)
 
             comm_losses = []
             if ablation.enable_packets or ablation.enable_context_head:
@@ -271,14 +357,14 @@ def compute_ehat_losses(
             if comm_losses:
                 comm_total = torch.stack(comm_losses).mean()
                 total = total + loss_cfg.lambda_comm * comm_total
-                metrics["loss_comm"] = float(comm_total.detach())
+                _record_metric(metrics, collect_metrics, "loss_comm", comm_total)
 
         if ablation.enable_stage_c and outputs.event_context is not None and outputs.event_logits is not None:
             top_bucket = model.bucket_exits[-1]
             event_target = outputs.latents[top_bucket].detach()
             evtstate_loss = F.mse_loss(outputs.event_context, event_target)
             total = total + loss_cfg.lambda_evtstate * evtstate_loss
-            metrics["loss_evtstate"] = float(evtstate_loss.detach())
+            _record_metric(metrics, collect_metrics, "loss_evtstate", evtstate_loss)
 
             temperature = loss_cfg.kd_temperature
             teacher = F.log_softmax(outputs.backbone.logits.float() / temperature, dim=-1)
@@ -286,7 +372,7 @@ def compute_ehat_losses(
             kd_loss = F.kl_div(student, teacher.exp(), reduction="batchmean") * (temperature**2)
             if ablation.enable_event_distillation:
                 total = total + loss_cfg.lambda_kd * kd_loss
-            metrics["loss_kd"] = float(kd_loss.detach())
+            _record_metric(metrics, collect_metrics, "loss_kd", kd_loss)
 
             if outputs.chunk_prediction is not None:
                 lower_latent = outputs.latents[model.config.event_lower_bucket]
@@ -295,7 +381,7 @@ def compute_ehat_losses(
                     outputs.event_context.detach(),
                 )
                 total = total + loss_cfg.lambda_chunk * chunk_loss
-                metrics["loss_chunk"] = float(chunk_loss.detach())
+                _record_metric(metrics, collect_metrics, "loss_chunk", chunk_loss)
 
             if ablation.enable_sparse_student:
                 sparse_lm = F.cross_entropy(
@@ -304,11 +390,11 @@ def compute_ehat_losses(
                     ignore_index=-1,
                 )
                 total = total + sparse_lm
-                metrics["loss_sparse_lm"] = float(sparse_lm.detach())
+                _record_metric(metrics, collect_metrics, "loss_sparse_lm", sparse_lm)
                 if outputs.event_mask is not None and loss_cfg.lambda_evtbudget > 0:
                     evtbudget = outputs.event_mask.float().mean()
                     total = total + loss_cfg.lambda_evtbudget * evtbudget
-                    metrics["loss_evtbudget"] = float(evtbudget.detach())
+                    _record_metric(metrics, collect_metrics, "loss_evtbudget", evtbudget)
 
     if ablation.enable_mtp_baseline and outputs.mtp_hidden_states:
         mtp_losses = []
@@ -328,9 +414,8 @@ def compute_ehat_losses(
         if mtp_losses:
             mtp_total = torch.stack(mtp_losses).mean()
             total = total + loss_cfg.lambda_mtp * mtp_total
-            metrics["loss_mtp"] = float(mtp_total.detach())
+            _record_metric(metrics, collect_metrics, "loss_mtp", mtp_total)
 
-    metrics["loss_total"] = float(total.detach())
-    metrics["tokens"] = float(targets.numel())
-    metrics["teacher_accept_mean"] = float(outputs.backbone.logits.argmax(dim=-1).eq(targets).float().mean().detach())
+    _record_metric(metrics, collect_metrics, "loss_total", total)
+    _record_metric(metrics, collect_metrics, "tokens", targets.numel())
     return total, metrics

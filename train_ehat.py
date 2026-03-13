@@ -14,13 +14,16 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from src.models import BucketedGPT, BucketedGPTConfig, EHATModel, EHATModelConfig
 from src.train import EHATLossConfig, compute_ehat_losses, get_ablation_spec, linear_anneal, list_ablation_names
 from src.train.common import (
+    ContextOracleReplayBuffer,
     DistributedDataLoader,
     WandbLogger,
     apply_lr,
     build_optimizers,
     cleanup_distributed,
+    compute_context_replay_loss,
     maybe_average,
     print0,
+    refresh_context_oracle_replay,
     save_checkpoint,
     setup_distributed,
 )
@@ -84,6 +87,15 @@ class TrainEHATArgs:
     wandb_name: str
     wandb_tags: list[str]
     wandb_mode: str
+    context_target_mode: str
+    context_oracle_fraction: float
+    context_oracle_max_samples: int
+    context_oracle_horizon: int
+    context_oracle_chunk_size: int
+    context_oracle_replay_capacity: int
+    context_oracle_replay_batch_size: int
+    context_oracle_replay_refresh_every: int
+    context_oracle_replay_weight: float
 
 
 def get_args() -> TrainEHATArgs:
@@ -144,6 +156,19 @@ def get_args() -> TrainEHATArgs:
     parser.add_argument("--wandb-name", default="")
     parser.add_argument("--wandb-tags", default="")
     parser.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
+    parser.add_argument(
+        "--context-target-mode",
+        choices=["proxy", "oracle", "hybrid"],
+        default="proxy",
+    )
+    parser.add_argument("--context-oracle-fraction", type=float, default=0.0)
+    parser.add_argument("--context-oracle-max-samples", type=int, default=0)
+    parser.add_argument("--context-oracle-horizon", type=int, default=8)
+    parser.add_argument("--context-oracle-chunk-size", type=int, default=16)
+    parser.add_argument("--context-oracle-replay-capacity", type=int, default=0)
+    parser.add_argument("--context-oracle-replay-batch-size", type=int, default=0)
+    parser.add_argument("--context-oracle-replay-refresh-every", type=int, default=0)
+    parser.add_argument("--context-oracle-replay-weight", type=float, default=1.0)
     args = parser.parse_args()
     return TrainEHATArgs(
         train_bin=args.train_bin,
@@ -190,6 +215,15 @@ def get_args() -> TrainEHATArgs:
         wandb_name=args.wandb_name,
         wandb_tags=[tag for tag in args.wandb_tags.split(",") if tag],
         wandb_mode=args.wandb_mode,
+        context_target_mode=args.context_target_mode,
+        context_oracle_fraction=args.context_oracle_fraction,
+        context_oracle_max_samples=args.context_oracle_max_samples,
+        context_oracle_horizon=args.context_oracle_horizon,
+        context_oracle_chunk_size=args.context_oracle_chunk_size,
+        context_oracle_replay_capacity=args.context_oracle_replay_capacity,
+        context_oracle_replay_batch_size=args.context_oracle_replay_batch_size,
+        context_oracle_replay_refresh_every=args.context_oracle_replay_refresh_every,
+        context_oracle_replay_weight=args.context_oracle_replay_weight,
     )
 
 
@@ -271,7 +305,13 @@ def build_backbone_and_ehat(args: TrainEHATArgs) -> tuple[BucketedGPT, EHATModel
 def main() -> None:
     args = get_args()
     ablation = get_ablation_spec(args.ablation)
-    loss_cfg = EHATLossConfig()
+    loss_cfg = EHATLossConfig(
+        context_target_mode=args.context_target_mode,
+        context_oracle_fraction=args.context_oracle_fraction,
+        context_oracle_max_samples=args.context_oracle_max_samples,
+        context_oracle_horizon=args.context_oracle_horizon,
+        context_oracle_chunk_size=args.context_oracle_chunk_size,
+    )
     device, rank, world_size, master_process = setup_distributed()
     try:
         def amp_context():
@@ -282,6 +322,7 @@ def main() -> None:
             return nullcontext()
 
         backbone, model = build_backbone_and_ehat(args)
+        model.configure_runtime(ablation)
         model = model.to(device)
         if args.compile_model and hasattr(torch, "compile"):
             model = torch.compile(model)
@@ -301,6 +342,18 @@ def main() -> None:
             muon_lr_factor=args.muon_lr_factor,
             muon_momentum=args.muon_momentum,
         )
+        context_replay = None
+        if (
+            ablation.enable_context_head
+            and args.context_oracle_replay_capacity > 0
+            and args.context_oracle_replay_batch_size > 0
+        ):
+            context_replay = ContextOracleReplayBuffer(
+                buckets=tuple(lower for lower, _ in raw_model.vertical_pairs),
+                feature_dim=raw_model.feature_dim,
+                capacity=args.context_oracle_replay_capacity,
+                pin_memory=device.type == "cuda",
+            )
 
         train_loader = DistributedDataLoader(
             args.train_bin,
@@ -368,9 +421,11 @@ def main() -> None:
                             loss, metrics = compute_ehat_losses(
                                 raw_model,
                                 outputs,
+                                x_val,
                                 y_val,
                                 ablation,
                                 loss_cfg,
+                                collect_metrics=master_process,
                             )
                         val_total += loss.detach()
                         for key, value in metrics.items():
@@ -414,13 +469,56 @@ def main() -> None:
                         loss, train_metrics = compute_ehat_losses(
                             raw_model,
                             outputs,
+                            x,
                             y,
                             ablation,
                             loss_cfg,
+                            collect_metrics=master_process,
                         )
+                        if context_replay is not None:
+                            replay_loss, replay_metrics = compute_context_replay_loss(
+                                raw_model,
+                                context_replay,
+                                batch_size=args.context_oracle_replay_batch_size,
+                                device=device,
+                            )
+                            if replay_loss is not None:
+                                loss = loss + (
+                                    loss_cfg.lambda_res
+                                    * args.context_oracle_replay_weight
+                                    * replay_loss
+                                )
+                            if master_process:
+                                train_metrics.update(replay_metrics)
                         train_loss_value = train_loss_value + loss.detach()
                         scaled_loss = loss / grad_accum_steps
                     scaled_loss.backward()
+                    if (
+                        context_replay is not None
+                        and args.context_oracle_replay_refresh_every > 0
+                        and micro_step == grad_accum_steps - 1
+                        and (step + 1) % args.context_oracle_replay_refresh_every == 0
+                    ):
+                        with amp_context():
+                            replay_refresh_metrics = refresh_context_oracle_replay(
+                                raw_model,
+                                outputs,
+                                x,
+                                y,
+                                context_replay,
+                                sample_fraction=args.context_oracle_fraction,
+                                max_samples=args.context_oracle_max_samples,
+                                horizon=args.context_oracle_horizon,
+                                gamma=loss_cfg.context_gamma,
+                                chunk_size=args.context_oracle_chunk_size,
+                            )
+                        if master_process:
+                            train_metrics_accum.update(
+                                {
+                                    key: train_metrics_accum.get(key, 0.0) + value
+                                    for key, value in replay_refresh_metrics.items()
+                                }
+                            )
                 for key, value in train_metrics.items():
                     train_metrics_accum[key] = train_metrics_accum.get(key, 0.0) + float(value)
 
