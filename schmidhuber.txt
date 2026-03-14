@@ -1,0 +1,169 @@
+Communicated by Fernando Pineda
+
+Learning Complex, Extended Sequences Using the Principle of History Compression
+
+Jürgen Schmidhuber
+Department of Computer Science, University of Colorado,
+Campus Box 430, Boulder, CO 80309 USA
+
+Previous neural network learning algorithms for sequence processing are computationally expensive and perform poorly when it comes to long time lags. This paper first introduces a simple principle for reducing the descriptions of event sequences without loss of information. A consequence of this principle is that only unexpected inputs can be relevant. This insight leads to the construction of neural architectures that learn to "divide and conquer" by recursively decomposing sequences. I describe two architectures. The first functions as a self-organizing multilevel hierarchy of recurrent networks. The second, involving only two recurrent networks, tries to collapse a multilevel predictor hierarchy into a single recurrent net. Experiments show that the system can require less computation per time step and many fewer training sequences than conventional training algorithms for recurrent nets.
+
+1 Introduction
+
+Several approaches to on-line supervised sequence learning have been proposed, including backpropagation through time (BPTT) (e.g., Williams and Peng 1990), the IID or RTRL algorithm (Robinson and Fallside 1987; Williams and Zipser 1989), and the recent fast-weight algorithm (Schmidhuber 1991b). These approaches are computationally intensive; BPTT is not local in time, RTRL-like algorithms are not local in space (Schmidhuber 1991c). Common to all of these approaches is that they do not try to selectively focus on relevant inputs; they waste efficiency and resources by focusing on every input. With many applications, a second drawback of these methods is the following: The longer the time lag between an event and the occurrence of a corresponding error the less information is carried by the corresponding backpropagated error signals. Mozer (1990) and Rohwer (1989) have addressed the latter problem but not the former. Ring (1991) on the other hand addresses both problems, but in a manner much different from that presented here.
+
+How can a system learn to focus on the relevant points in time? What does it mean for a point in time to be relevant? How can the system learn to reduce the numbers of inputs to be considered over time without losing information? A major contribution of this work is an adaptive method for removing redundant information from sequences. The next section shows that the system ought to focus on unexpected inputs and ignore expected ones.
+
+Neural Computation 4, 234-242 (1992) © 1992 Massachusetts Institute of Technology
+
+2 History Compression
+
+Consider a deterministic discrete time predictor (not necessarily a neural network) whose state at time t is described by an environmental input vector i(t), an internal state vector h(t), and an output vector o(t). The environment may be nondeterministic. At time 0, the predictor starts with i(0) and an internal start state h(0). At time t ≥ 0, the predictor computes
+
+o(t) = f[i(t), h(t)]
+
+At time t > 0, the predictor furthermore computes
+
+h(t) = g[i(t − 1), h(t − 1)]
+
+All information about the input at a given time t<sub>x</sub> can be reconstructed from the knowledge about
+
+t<sub>x</sub>, f, g, i(0), h(0), and the pairs [t<sub>s</sub>, i(t<sub>s</sub>)] for which
+
+0 < t<sub>s</sub> ≤ t<sub>x</sub> and o(t<sub>s</sub> − 1) ≠ i(t<sub>s</sub>)
+
+This is because if o(t) = i(t + 1) at a given time t, then the predictor is able to predict the next input from the previous ones. The new input is derivable by means of f and g.
+
+Information about the observed input sequence can be even further compressed beyond just the unpredicted input vectors i(t<sub>s</sub>). It suffices to know only those elements of the vectors i(t<sub>s</sub>) that were not correctly predicted.
+
+This observation implies that we can discriminate one sequence from another by knowing just the unpredicted inputs and the corresponding time steps at which they occurred. No information is lost if we ignore the expected inputs. We do not even have to know f and g. I call this the principle of history compression.
+
+From a theoretical point of view it is important to know at what time an unexpected input occurs; otherwise there will be a potential for ambiguities: Two different input sequences may lead to the same shorter sequence of unpredicted inputs. With many practical tasks, however, there is no need for knowing the critical time steps, as I show later.
+
+3 A Self-Organizing Multilevel Predictor Hierarchy
+
+Using the principle of history compression we can build a self-organizing hierarchical neural "chunking" system. The system detects causal dependencies in the temporal input stream and learns to attend to unexpected inputs instead of focusing on every input. It learns to reflect both the relatively local and the relatively global temporal regularities contained in the input stream.
+
+The basic task can be formulated as a prediction task. At a given time step the goal is to predict the next input from previous inputs. If there are external target vectors at certain time steps then they are simply treated as another part of the input to be predicted.
+
+The architecture is a hierarchy of predictors, the input to each level of the hierarchy is coming from the previous level. P<sub>i</sub> denotes the ith level network, which is trained to predict its own next input from its previous inputs.1 We take P<sub>i</sub> to be a conventional dynamic recurrent neural network (Robinson and Fallside 1987; Williams and Zipser 1989; Williams and Peng 1990); however, it might be some other adaptive sequence processing device as well.2
+
+At each time step the input of the lowest level recurrent predictor P<sub>0</sub> is the current external input. We create a new higher level adaptive predictor P<sub>s+1</sub> whenever the adaptive predictor at the previous level, P<sub>s</sub>, stops improving its predictions. When this happens the weight-changing mechanism of P<sub>s</sub> is switched off (to exclude potential instabilities caused by ongoing modifications of the lower level predictors). If at a given time step P<sub>s</sub> (s ≥ 0) fails to predict its next input (or if we are at the beginning of a training sequence that usually is not predictable either) then P<sub>s+1</sub> will receive as input the concatenation of this next input of P<sub>s</sub> plus a unique representation of the corresponding time step;3 the activations of P<sub>s+1</sub>'s hidden and output units will be updated. Otherwise P<sub>s+1</sub> will not perform an activation update. This procedure ensures that P<sub>s+1</sub> is fed with an unambiguous reduced description of the input sequence observed by P<sub>s</sub>. This is theoretically justified by the principle of history compression.
+
+In general, P<sub>s+1</sub> will receive fewer inputs over time than P<sub>s</sub>. With existing learning algorithms, the higher level predictor should have less difficulties in learning to predict the critical inputs than the lower level predictor. This is because P<sub>s+1</sub>'s "credit assignment paths" will often be short compared to those of P<sub>s</sub>. This will happen if the incoming inputs carry global temporal structure that has not yet been discovered by P<sub>s</sub>.
+
+This method is a simplification and an improvement of the recent chunking method described by Schmidhuber (1991a).
+
+Often a multilevel predictor hierarchy will be the fastest way of learning to deal with sequences with multilevel temporal structure (e.g., speech). Experiments have shown that multilevel predictors can quickly learn tasks that are practically unlearnable by conventional recurrent networks (e.g., Hochreiter 1991). One disadvantage of a predictor hierarchy, however, is that it is not known in advance how many levels will be needed. Another disadvantage is that levels are explicitly separated from each other. It can be possible, however, to collapse the hierarchy into a single network as described next.
+
+4 Collapsing the Hierarchy into a Single Recurrent Net
+4.1 Outline.
+
+I now describe an architecture consisting of two conventional recurrent networks: The automatizer A and the chunker C. At each time step A receives the current external input. A's error function is 3-fold: One term forces it to emit certain desired target outputs at certain times. If there is a target, then it becomes part of the next input. The second term forces A at every time step to predict its own next nontarget input. The third (crucial) term will be explained below.
+
+If and only if A makes an error concerning the first and second term of its error function, the unpredicted input (including a potentially available teaching vector) along with a unique representation of the current time step will become the new input to C. Before this new input can be processed, C (whose last input may have occurred many time steps earlier) is trained to predict this higher level input from its current internal state and its last input (employing a conventional recurrent net algorithm). After this, C performs an activation update that contributes to a higher level internal representation of the input history. Note that according to the principle of history compression C is fed with an unambiguous reduced description of the input history. The information deducable by means of A's predictions can be considered as redundant. (The beginning of an episode usually is not predictable, therefore it has to be fed to the chunking level, too.)
+
+Since C's "credit assignment paths" will often be short compared to those of A, C will often be able to develop useful internal representations of previous unexpected input events. Due to the final term of its error function, A will be forced to reproduce these internal representations, by predicting C's state. Therefore A will be able to create useful internal representations by itself in an early stage of processing a given sequence; it will often receive meaningful error signals long before errors of the first or second kind occur. These internal representations in turn must carry the discriminating information for enabling A to improve its low-level predictions. Therefore the chunker will receive fewer and fewer inputs, since more and more inputs become predictable by the automatizer. This is the collapsing operation. Ideally, the chunker will become obsolete after some time.
+
+It must be emphasized that unlike the incremental creation of a multilevel predictor hierarchy described in Section 3 there is no formal proof that the 2-net on-line version is free of instabilities. For instance, one can imagine situations where A unlearns previously learned predictions because of the third term of its error function. Relative weighting of the different terms in A's error function represents an ad hoc remedy for this potential problem. In the experiments (presented in Section 5) relative weighting was not necessary.
+
+4.2 Details of the 2-Net Chunking Architecture.
+
+The system described below is the on-line version of a representative of a number of variations of the basic principle described in Section 4.1. See Schmidhuber (1991c) for various modifications.
+
+Table 1 gives an overview of various time-dependent activation vectors relevant for the description of the algorithm. Additional notation: "o" is the concatenation operator; δ<sub>a</sub>(t) = 1 if the teacher provides a target vector d(t) at time t and δ<sub>a</sub>(t) = 0 otherwise. If δ<sub>a</sub>(t) = 0 then d(t) takes on some default value, for example, the zero vector.
+
+A has n<sub>I</sub> + n<sub>D</sub> input units, n<sub>H<sub>A</sub></sub> hidden units, and n<sub>O<sub>A</sub></sub> output units (see Table 1). With pure prediction tasks n<sub>D</sub> = 0. C has n<sub>H<sub>C</sub></sub> hidden units, and n<sub>O<sub>C</sub></sub> output units. All of A's input and hidden units have directed connections to all of A's hidden and output units. All input units of A have directed connections to all hidden and output units of C. This is because A's input units serve as input units for C at certain time steps. There are additional n<sub>time</sub> input units for C for providing unique representations of the current time step. These additional input units also have directed connections to all hidden and output units of C. All hidden units of C have directed connections to all hidden and output units of C.
+
+A will try to make d<sub>A</sub>(t) equal to d(t) if δ<sub>a</sub>(t) = 1, and it will try to make p<sub>A</sub>(t) equal to x(t), thus trying to predict x(t). Here again the target prediction problem is defined as a special case of an input prediction problem. C will try to make d<sub>C</sub>(t) equal to the externally provided teaching vector d(t) if δ<sub>a</sub>(t) = 1 and if A failed to emit d(t). Furthermore, it will always try to make p<sub>C</sub>(t) o s<sub>C</sub>(t) equal to the next nonteaching input to be processed by C. This input may be many time steps ahead. Finally, and most importantly, A will try to make q<sub>A</sub>(t) equal to h<sub>C</sub>(t) o o<sub>C</sub>(t), thus trying to predict the state of C. The activations of C's output units are considered as part of its state.
+
+Both C and A simultaneously are trained by a conventional algorithm for recurrent networks in an on-line fashion. Both the IID algorithm and BPTT are appropriate. In particular, computationally inexpensive variants of BPTT (Williams and Peng 1990) are interesting: There are tasks with hierarchical temporal structure where only a few iterations of "backpropagation back into time" per time step are in principle sufficient to bridge arbitrary time lags (see Section 5).
+
+I now describe the (quite familiar) procedure for updating activations in a net.
+
+Repeat for a constant number of iterations (typically one or two):
+
+For each noninput unit j of N compute â<sub>j</sub> = f<sub>j</sub>(∑<sub>i</sub> a<sub>i</sub>w<sub>ji</sub>), where a<sub>j</sub> is the current activation of unit j, f<sub>j</sub> is a semilinear differentiable function, and w<sub>ji</sub> is the weight on the directed connection from unit i to unit j.
+
+For all noninput units j: set a<sub>j</sub> equal to â<sub>j</sub>.
+
+I now specify the input-output behavior of the chunker and the automatizer as well as the details of error injection.
+
+Initialization: All weights are initialized randomly. In the beginning, at time step 0, make h<sub>C</sub>(0) and h<sub>A</sub>(0) equal to zero, and make i<sub>A</sub>(0) equal d(0) o x(0). Represent time step 0 in time(0). Update C to obtain h<sub>C</sub>(1) and o<sub>C</sub>(1).
+
+Table 1: Definitions of Symbols Representing Time-Dependent Activation Vectors.<sup>a</sup>
+
+Vector	Description (referring to time t)	Dimension
+x(t)	"Normal" environmental input	n<sub>I</sub>
+d(t)	Teacher-defined target	n<sub>D</sub>
+i<sub>A</sub>(t) = x(t) o d(t)	A's input	n<sub>I</sub> + n<sub>D</sub>
+h<sub>A</sub>(t)	A's hidden activations	n<sub>H<sub>A</sub></sub>
+d<sub>A</sub>(t)	A's prediction of d(t)	n<sub>D</sub>
+p<sub>A</sub>(t)	A's prediction of x(t)	n<sub>I</sub>
+time(t)	Unique representation of t	n<sub>time</sub>
+h<sub>C</sub>(t)	C's hidden activations	n<sub>H<sub>C</sub></sub>
+d<sub>C</sub>(t)	C's prediction of C's next target input	n<sub>D</sub>
+p<sub>C</sub>(t)	C's prediction of C's next "normal" input	n<sub>I</sub>
+s<sub>C</sub>(t)	C's prediction of C's next "time" input	n<sub>time</sub>
+o<sub>C</sub>(t)	d<sub>C</sub>(t) o p<sub>C</sub>(t) o s<sub>C</sub>(t)	n<sub>O<sub>C</sub></sub> = n<sub>D</sub> + n<sub>I</sub> + n<sub>time</sub>
+q<sub>A</sub>(t)	A's prediction of h<sub>C</sub>(t) o o<sub>C</sub>(t)	n<sub>H<sub>C</sub></sub> + n<sub>O<sub>C</sub></sub>
+o<sub>A</sub>(t)	d<sub>A</sub>(t) o p<sub>A</sub>(t) o q<sub>A</sub>(t)	n<sub>O<sub>A</sub></sub> = n<sub>D</sub> + n<sub>I</sub> + n<sub>H<sub>C</sub></sub> + n<sub>O<sub>C</sub></sub>
+
+<sup>a</sup> "o" is the concatenation operator. h<sub>A</sub>(t) and o<sub>A</sub>(t) are based on previous inputs and are computed without knowledge about d(t) and x(t).
+
+For all times t > 0 until interruption do:
+
+Update A to obtain h<sub>A</sub>(t) and o<sub>A</sub>(t). A's error e<sub>A</sub>(t) is defined as
+
+2e<sub>A</sub>(t) = [p<sub>A</sub>(t) o q<sub>A</sub>(t) - x(t) o h<sub>C</sub>(t) o *o<sub>C</sub>(t)]<sup>T</sup>[p<sub>A</sub>(t) o q<sub>A</sub>(t) - x(t) o h<sub>C</sub>(t) o *o<sub>C</sub>(t)] + δ<sub>a</sub>(t)[d<sub>A</sub>(t) - *d(t)]<sup>T</sup>[d<sub>A</sub>(t) - *d(t)]
+
+Use a gradient descent algorithm for dynamic recurrent nets to change each weight w<sub>ij</sub> of A in proportion to (the approximation of) -∂e<sub>A</sub>(t)/∂w<sub>ij</sub>. Set i<sub>A</sub>(t) to d(t) o x(t). Uniquely represent t in time(t).
+
+If A's low-level error
+
+2e<sub>p</sub>(t) = [p<sub>A</sub>(t) - *x(t)]<sup>T</sup>[p<sub>A</sub>(t) - *x(t)] + δ<sub>a</sub>(t)[d<sub>A</sub>(t) - *d(t)]<sup>T</sup>[d<sub>A</sub>(t) - *d(t)]
+
+is less or equal to a small constant β ≥ 0, then set h<sub>C</sub>(t + 1) = h<sub>C</sub>(t), o<sub>C</sub>(t + 1) = o<sub>C</sub>(t).
+Else define C's prediction error e<sub>C</sub>(t) as
+
+2e<sub>C</sub>(t) = [p<sub>C</sub>(t) - *x(t)]<sup>T</sup>[p<sub>C</sub>(t) - x(t)] + δ<sub>a</sub>(t)[d<sub>C</sub>(t) - *d(t)]<sup>T</sup>[d<sub>C</sub>(t) - d(t)] + [s<sub>C</sub>(t) - *time(t)]<sup>T</sup>[s<sub>C</sub>(t) - time(t)]
+
+use a gradient descent algorithm for dynamic recurrent nets to change each weight w<sub>ij</sub> of C in proportion to (the approximation of) -∂e<sub>C</sub>(t)/∂w<sub>ij</sub>, and update C to obtain h<sub>C</sub>(t + 1) and o<sub>C</sub>(t + 1).
+
+5 An Experiment
+
+Josef Hochreiter (a student at TUM) tested a chunking system against a conventional recurrent net algorithm. See Hochreiter (1991) and Schmidhuber (1991c) for details. A prediction task with a 20-step time lag was constructed. There were 22 possible input symbols a, x, b<sub>1</sub>, b<sub>2</sub>, ..., b<sub>20</sub>. The learning systems observed one input symbol at a time. There were only two possible input sequences: ab<sub>1</sub>, ..., b<sub>20</sub> and xb<sub>1</sub>, ..., b<sub>20</sub>. These were presented to the learning systems in random order. At a given time step, one goal was to predict the next input (note that in general it was not possible to predict the first symbol of each sequence due to the random occurrence of x and a). The second (and more difficult) goal was to make the activation of a particular output unit (the "target unit") equal to 1 whenever the last 21 processed input symbols were a, b<sub>1</sub>, ..., b<sub>20</sub> and to make this activation 0 whenever the last 21 processed input symbols were x, b<sub>1</sub>, ..., b<sub>20</sub>. No episode boundaries were used: Input sequences were fed to the learning systems without providing information about their beginnings and their ends. Therefore there was a continuous stream of input events.
+
+With the conventional algorithm, with various learning rates, and with more than 1,000,000 training sequences it was not possible to obtain a significant performance improvement concerning the target unit. A similar task involving time lags of as few as 5 steps required many hundreds of thousands of training sequences.
+
+But, a chunking system was able to solve the 20-step task rather quickly, using an efficient approximation of the BPTT method where error was propagated a maximum of 3 steps into the past (although there was a 20 step time lag!). No unique representations of time steps were necessary for this task. Out of 17 test runs 13 required fewer than 5000 training sequences. The remaining test runs required fewer than 35,000 training sequences.
+
+Typically, A quickly learned to predict the "easy" symbols b<sub>2</sub>, ..., b<sub>20</sub>. This led to a greatly reduced input sequence for C, which now did not have many problems in learning to predict the target values at the end of the sequences. After a while A was able to mimic C's internal representations, which in turn allowed it to learn correct target predictions by itself. A's final weight matrix often looked like one that one would hope to get from the conventional algorithm: There were hidden units that learned to bridge the 20-step time lags by means of strong self-connections. The chunking system needed less computation per time step than the conventional method. Still it required many fewer training sequences.
+
+6 Concluding Remarks
+
+It seems that people tend to memorize and focus on atypical or unexpected events and that they often try to explain new atypical events in terms of previous atypical events. In light of the principle of history compression this makes a lot of sense.
+
+Once events become expected, they tend to become "subconscious." There is an obvious analogy to the chunking algorithm: The chunker's attention is removed from events that become expected; they become "subconscious" (automatized) and give rise to even higher level "abstractions" of the chunker's "consciousness."4
+
+The chunking systems described in Schmidhuber (1991a,c) and the current paper try to detect temporal regularities and learn to use them for identifying relevant points in time. A general criticism of more conventional algorithms can be formulated as follows: These algorithms do not try to selectively focus on relevant inputs, they waste efficiency and resources by focusing on every input.
+
+Speech is a good example of a domain involving multilevel temporal structure. Ongoing research will explore the application of chunking systems to speech recognition.
+
+The principle of history compression is not limited to neural networks. Any adaptive sequence processing device could make use of it.
+
+1
+
+Recently I became aware that Don Mathis had some related ideas (personal communication). A hierarchical approach to sequence generation was pursued by Miyata (1988). See Ring (1991) for an alternative method of building "chunking" hierarchies.
+
+2
+
+For instance, we might employ the more limited feedforward networks and a "time window" approach. In this case, the number of previous inputs to be considered as a basis for the next prediction will remain fixed.
+
+3
+
+A unique time representation is theoretically necessary to provide P<sub>s+1</sub> with unambiguous information about when the failure occurred (see also the last paragraph of Section 2). A unique representation of the time that went by since the last unpredicted input occurred will do as well.
+
+4
+
+This distinction between attended and automized events can also be found in the systems of Myers (1990) and of Ring (1991).
