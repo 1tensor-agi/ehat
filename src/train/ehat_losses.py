@@ -40,6 +40,8 @@ class EHATLossConfig:
     context_oracle_horizon: int = 8
     context_oracle_chunk_size: int = 16
     rollout_row_chunk_size: int = 256
+    detach_aux_backbone: bool = False
+    aux_warmup_steps: int = 0
 
 
 def linear_anneal(
@@ -294,10 +296,14 @@ def compute_ehat_losses(
     loss_cfg: EHATLossConfig,
     *,
     collect_metrics: bool = True,
+    step: int = 0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     metrics: dict[str, float] = {}
     total = outputs.backbone.loss
     _record_metric(metrics, collect_metrics, "loss_lm", outputs.backbone.loss)
+    # Scale aux losses (everything except LM and exit) by warmup factor
+    aux_scale = min(1.0, step / loss_cfg.aux_warmup_steps) if loss_cfg.aux_warmup_steps > 0 else 1.0
+    _record_metric(metrics, collect_metrics, "aux_scale", torch.tensor(aux_scale))
     aux_selection = outputs.aux_selection
     active_draft_buckets = (
         list(model.draft_buckets)
@@ -320,7 +326,8 @@ def compute_ehat_losses(
             _record_metric(metrics, collect_metrics, "loss_exit", loss_exit)
 
     if ablation.enable_stage_a or ablation.enable_stage_b or ablation.enable_stage_c:
-        final_ce = _token_ce(outputs.backbone.logits, targets).float()
+        bb_logits = outputs.backbone.logits.detach() if loss_cfg.detach_aux_backbone else outputs.backbone.logits
+        final_ce = _token_ce(bb_logits, targets).float()
         for bucket, seq in outputs.rollout.items():
             if bucket not in active_draft_buckets:
                 continue
@@ -337,7 +344,7 @@ def compute_ehat_losses(
             if outputs.self_values.get(bucket) is None:
                 continue
             self_loss = F.huber_loss(outputs.self_values[bucket], self_target.detach())
-            total = total + loss_cfg.lambda_self * self_loss
+            total = total + aux_scale * loss_cfg.lambda_self * self_loss
             _record_metric(metrics, collect_metrics, f"loss_self_b{bucket}", self_loss)
 
             if ablation.enable_utility_head:
@@ -395,7 +402,7 @@ def compute_ehat_losses(
                     outputs.utility_values[bucket],
                     utility_target.detach() / max(len(seq.latents), 1),
                 )
-                total = total + loss_cfg.lambda_utility * utility_loss
+                total = total + aux_scale * loss_cfg.lambda_utility * utility_loss
                 _record_metric(metrics, collect_metrics, f"loss_utility_b{bucket}", utility_loss)
 
             spec_losses = []
@@ -461,15 +468,15 @@ def compute_ehat_losses(
                             )
             if spec_losses:
                 spec_loss_total = torch.stack(spec_losses).sum()
-                total = total + loss_cfg.lambda_spec * spec_loss_total
+                total = total + aux_scale * loss_cfg.lambda_spec * spec_loss_total
                 _record_metric(metrics, collect_metrics, f"loss_spec_b{bucket}", spec_loss_total)
             if state_losses:
                 state_loss_total = torch.stack(state_losses).sum()
-                total = total + loss_cfg.lambda_state * state_loss_total
+                total = total + aux_scale * loss_cfg.lambda_state * state_loss_total
                 _record_metric(metrics, collect_metrics, f"loss_state_b{bucket}", state_loss_total)
             if overlap_losses:
                 overlap_loss_total = torch.stack(overlap_losses).sum()
-                total = total + loss_cfg.lambda_ov * overlap_loss_total
+                total = total + aux_scale * loss_cfg.lambda_ov * overlap_loss_total
                 _record_metric(metrics, collect_metrics, f"loss_ov_b{bucket}", overlap_loss_total)
 
         if ablation.enable_stage_b:
@@ -535,7 +542,7 @@ def compute_ehat_losses(
                         aux_selection.positions,
                     ].detach()
                 vert_loss = F.mse_loss(vert_pred, upper_target)
-                total = total + loss_cfg.lambda_vert * vert_loss
+                total = total + aux_scale * loss_cfg.lambda_vert * vert_loss
                 _record_metric(metrics, collect_metrics, f"loss_vert_{lower}_{upper}", vert_loss)
 
                 if lower in outputs.rollout:
@@ -642,7 +649,7 @@ def compute_ehat_losses(
                         context_mask,
                     )
                     if context_mask is None or context_mask.sum() > 0:
-                        total = total + loss_cfg.lambda_res * context_loss
+                        total = total + aux_scale * loss_cfg.lambda_res * context_loss
                         _record_metric(metrics, collect_metrics, f"loss_ctx_b{lower}", context_loss)
 
                 if ablation.enable_packets:
@@ -650,14 +657,14 @@ def compute_ehat_losses(
                     packet_resid = outputs.packet_residuals[(lower, upper)]
                     residual_target = upper_target - vert_pred.detach()
                     packet_recon = F.mse_loss(packet_resid, residual_target)
-                    total = total + loss_cfg.lambda_pkt * packet_recon
+                    total = total + aux_scale * loss_cfg.lambda_pkt * packet_recon
                     _record_metric(metrics, collect_metrics, f"loss_pkt_recon_{lower}_{upper}", packet_recon)
                     routing = torch.sigmoid(
                         (routing_target - loss_cfg.context_tau) / loss_cfg.routing_temperature
                     )
                     sparsity = (1.0 - routing).unsqueeze(-1) * packet.abs()
                     sparsity_loss = sparsity.mean()
-                    total = total + loss_cfg.packet_l1_weight * sparsity_loss
+                    total = total + aux_scale * loss_cfg.packet_l1_weight * sparsity_loss
                     _record_metric(metrics, collect_metrics, f"loss_pkt_sparse_{lower}_{upper}", sparsity_loss)
 
             comm_losses = []
@@ -705,14 +712,14 @@ def compute_ehat_losses(
                     comm_losses.append(F.mse_loss(lhs, rhs))
             if comm_losses:
                 comm_total = torch.stack(comm_losses).mean()
-                total = total + loss_cfg.lambda_comm * comm_total
+                total = total + aux_scale * loss_cfg.lambda_comm * comm_total
                 _record_metric(metrics, collect_metrics, "loss_comm", comm_total)
 
         if ablation.enable_stage_c and outputs.event_context is not None and outputs.event_logits is not None:
             top_bucket = model.bucket_exits[-1]
             event_target = outputs.latents[top_bucket].detach()
             evtstate_loss = F.mse_loss(outputs.event_context, event_target)
-            total = total + loss_cfg.lambda_evtstate * evtstate_loss
+            total = total + aux_scale * loss_cfg.lambda_evtstate * evtstate_loss
             _record_metric(metrics, collect_metrics, "loss_evtstate", evtstate_loss)
 
             temperature = loss_cfg.kd_temperature
@@ -720,7 +727,7 @@ def compute_ehat_losses(
             student = F.log_softmax(outputs.event_logits.float() / temperature, dim=-1)
             kd_loss = F.kl_div(student, teacher.exp(), reduction="batchmean") * (temperature**2)
             if ablation.enable_event_distillation:
-                total = total + loss_cfg.lambda_kd * kd_loss
+                total = total + aux_scale * loss_cfg.lambda_kd * kd_loss
             _record_metric(metrics, collect_metrics, "loss_kd", kd_loss)
 
             if outputs.chunk_prediction is not None:
@@ -729,7 +736,7 @@ def compute_ehat_losses(
                     outputs.chunk_prediction,
                     outputs.event_context.detach(),
                 )
-                total = total + loss_cfg.lambda_chunk * chunk_loss
+                total = total + aux_scale * loss_cfg.lambda_chunk * chunk_loss
                 _record_metric(metrics, collect_metrics, "loss_chunk", chunk_loss)
 
             if ablation.enable_sparse_student:
@@ -742,7 +749,7 @@ def compute_ehat_losses(
                 _record_metric(metrics, collect_metrics, "loss_sparse_lm", sparse_lm)
                 if outputs.event_mask is not None and loss_cfg.lambda_evtbudget > 0:
                     evtbudget = outputs.event_mask.float().mean()
-                    total = total + loss_cfg.lambda_evtbudget * evtbudget
+                    total = total + aux_scale * loss_cfg.lambda_evtbudget * evtbudget
                     _record_metric(metrics, collect_metrics, "loss_evtbudget", evtbudget)
 
     if ablation.enable_mtp_baseline and outputs.mtp_hidden_states:
@@ -762,7 +769,7 @@ def compute_ehat_losses(
             )
         if mtp_losses:
             mtp_total = torch.stack(mtp_losses).mean()
-            total = total + loss_cfg.lambda_mtp * mtp_total
+            total = total + aux_scale * loss_cfg.lambda_mtp * mtp_total
             _record_metric(metrics, collect_metrics, "loss_mtp", mtp_total)
 
     _record_metric(metrics, collect_metrics, "loss_total", total)

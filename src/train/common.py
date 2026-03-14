@@ -137,11 +137,15 @@ def build_optimizers(
     betas: tuple[float, float] = (0.9, 0.95),
     muon_lr_factor: float = 0.1,
     muon_momentum: float = 0.95,
+    backbone_lr_factor: float = 1.0,
 ) -> list[torch.optim.Optimizer]:
     muon_params = []
+    muon_backbone_params = []
     muon_param_ids = set()
     decay_params = []
     no_decay_params = []
+    backbone_decay_params = []
+    backbone_no_decay_params = []
 
     if optimizer_name == "muon":
         for name, param in model.named_parameters():
@@ -155,34 +159,56 @@ def build_optimizers(
                 and "lm_head" not in lower_name
                 and "embed" not in lower_name
             ):
-                muon_params.append(param)
+                if name.startswith("backbone.") and backbone_lr_factor != 1.0:
+                    muon_backbone_params.append(param)
+                else:
+                    muon_params.append(param)
                 muon_param_ids.add(id(param))
 
     for name, param in model.named_parameters():
         if not param.requires_grad or id(param) in muon_param_ids:
             continue
         lower_name = name.lower()
+        is_backbone = name.startswith("backbone.") and backbone_lr_factor != 1.0
         if param.ndim < 2 or lower_name.endswith("bias") or "norm" in lower_name or "ln_" in lower_name:
-            no_decay_params.append(param)
+            if is_backbone:
+                backbone_no_decay_params.append(param)
+            else:
+                no_decay_params.append(param)
         else:
-            decay_params.append(param)
+            if is_backbone:
+                backbone_decay_params.append(param)
+            else:
+                decay_params.append(param)
 
     fused = torch.cuda.is_available()
+    adamw_groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    if backbone_lr_factor != 1.0:
+        backbone_lr = learning_rate * backbone_lr_factor
+        if backbone_decay_params:
+            adamw_groups.append({"params": backbone_decay_params, "weight_decay": weight_decay, "lr": backbone_lr, "_backbone": True})
+        if backbone_no_decay_params:
+            adamw_groups.append({"params": backbone_no_decay_params, "weight_decay": 0.0, "lr": backbone_lr, "_backbone": True})
     optimizers: list[torch.optim.Optimizer] = [
         torch.optim.AdamW(
-            [
-                {"params": decay_params, "weight_decay": weight_decay},
-                {"params": no_decay_params, "weight_decay": 0.0},
-            ],
+            adamw_groups,
             lr=learning_rate,
             betas=betas,
             fused=fused,
         )
     ]
-    if optimizer_name == "muon" and muon_params:
+    if optimizer_name == "muon" and (muon_params or muon_backbone_params):
+        muon_groups = []
+        if muon_params:
+            muon_groups.append({"params": muon_params, "lr": learning_rate * muon_lr_factor})
+        if muon_backbone_params:
+            muon_groups.append({"params": muon_backbone_params, "lr": learning_rate * muon_lr_factor * backbone_lr_factor, "_backbone": True})
         optimizers.append(
             Muon(
-                muon_params,
+                muon_groups,
                 lr=learning_rate * muon_lr_factor,
                 momentum=muon_momentum,
             )
@@ -196,14 +222,19 @@ def apply_lr(
     optimizer_name: str,
     muon_lr_factor: float,
     muon_momentum: float,
+    backbone_lr_factor: float = 1.0,
 ) -> None:
     for optimizer in optimizers:
-        for group in optimizer.param_groups:
-            group["lr"] = base_lr
         if optimizer_name == "muon" and optimizer.__class__.__name__ == "Muon":
             for group in optimizer.param_groups:
-                group["lr"] = base_lr * muon_lr_factor
+                is_backbone = group.get("_backbone", False)
+                lr = base_lr * muon_lr_factor * (backbone_lr_factor if is_backbone else 1.0)
+                group["lr"] = lr
                 group["momentum"] = muon_momentum
+        else:
+            for group in optimizer.param_groups:
+                is_backbone = group.get("_backbone", False)
+                group["lr"] = base_lr * (backbone_lr_factor if is_backbone else 1.0)
 
 
 class WandbLogger:

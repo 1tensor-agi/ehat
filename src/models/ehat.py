@@ -676,6 +676,7 @@ class EHATModel(nn.Module):
         event_threshold: Optional[float] = None,
         forward_plan: Optional[EHATForwardPlan] = None,
         aux_selection: Optional[AuxTokenSelection] = None,
+        detach_aux_backbone: bool = False,
     ) -> EHATForwardOutput:
         plan = self.runtime_plan if forward_plan is None else forward_plan
         if plan.compute_event_core:
@@ -695,6 +696,8 @@ class EHATModel(nn.Module):
             exit_logit_layers=plan.exit_logit_layers,
         )
         latents = self.project_latents(backbone_out, plan.bucket_hidden_layers)
+        if detach_aux_backbone:
+            latents = {k: v.detach() for k, v in latents.items()}
         rollout = {}
         self_values = {}
         utility_values = {}
@@ -703,7 +706,7 @@ class EHATModel(nn.Module):
             if bucket not in latents or bucket not in backbone_out.exit_logits:
                 continue
             bucket_latent = latents[bucket]
-            bucket_logits = backbone_out.exit_logits[bucket]
+            bucket_logits = backbone_out.exit_logits[bucket].detach() if detach_aux_backbone else backbone_out.exit_logits[bucket]
             if aux_selection is not None:
                 bucket_latent = self.gather_token_rows(bucket_latent, aux_selection)
                 bucket_logits = self.gather_token_rows(bucket_logits, aux_selection)

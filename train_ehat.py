@@ -101,6 +101,20 @@ class TrainEHATArgs:
     aux_loss_fraction: float
     aux_loss_max_samples: int
     rollout_row_chunk_size: int
+    detach_aux_backbone: bool
+    aux_warmup_steps: int
+    init_from_checkpoint: str
+    freeze_backbone: bool
+    backbone_lr_factor: float
+    lambda_exit: Optional[float]
+    lambda_self: Optional[float]
+    lambda_spec: Optional[float]
+    lambda_state: Optional[float]
+    lambda_ov: Optional[float]
+    lambda_utility: Optional[float]
+    lambda_vert: Optional[float]
+    lambda_pkt: Optional[float]
+    lambda_mtp: Optional[float]
 
 
 def get_args() -> TrainEHATArgs:
@@ -178,6 +192,20 @@ def get_args() -> TrainEHATArgs:
     parser.add_argument("--aux-loss-fraction", type=float, default=0.25)
     parser.add_argument("--aux-loss-max-samples", type=int, default=0)
     parser.add_argument("--rollout-row-chunk-size", type=int, default=256)
+    parser.add_argument("--detach-aux-backbone", action="store_true")
+    parser.add_argument("--aux-warmup-steps", type=int, default=0)
+    parser.add_argument("--lambda-exit", type=float, default=None)
+    parser.add_argument("--lambda-self", type=float, default=None)
+    parser.add_argument("--lambda-spec", type=float, default=None)
+    parser.add_argument("--lambda-state", type=float, default=None)
+    parser.add_argument("--lambda-ov", type=float, default=None)
+    parser.add_argument("--lambda-utility", type=float, default=None)
+    parser.add_argument("--lambda-vert", type=float, default=None)
+    parser.add_argument("--lambda-pkt", type=float, default=None)
+    parser.add_argument("--lambda-mtp", type=float, default=None)
+    parser.add_argument("--init-from-checkpoint", default="", help="Path to a training checkpoint to load backbone weights from")
+    parser.add_argument("--freeze-backbone", action="store_true", help="Freeze backbone parameters, only train EHAT modules")
+    parser.add_argument("--backbone-lr-factor", type=float, default=1.0, help="LR multiplier for backbone params (e.g. 0.1 for Phase A3)")
     args = parser.parse_args()
     return TrainEHATArgs(
         train_bin=args.train_bin,
@@ -237,6 +265,20 @@ def get_args() -> TrainEHATArgs:
         aux_loss_fraction=args.aux_loss_fraction,
         aux_loss_max_samples=args.aux_loss_max_samples,
         rollout_row_chunk_size=args.rollout_row_chunk_size,
+        detach_aux_backbone=args.detach_aux_backbone,
+        aux_warmup_steps=args.aux_warmup_steps,
+        init_from_checkpoint=args.init_from_checkpoint,
+        freeze_backbone=args.freeze_backbone,
+        backbone_lr_factor=args.backbone_lr_factor,
+        lambda_exit=args.lambda_exit,
+        lambda_self=args.lambda_self,
+        lambda_spec=args.lambda_spec,
+        lambda_state=args.lambda_state,
+        lambda_ov=args.lambda_ov,
+        lambda_utility=args.lambda_utility,
+        lambda_vert=args.lambda_vert,
+        lambda_pkt=args.lambda_pkt,
+        lambda_mtp=args.lambda_mtp,
     )
 
 
@@ -339,6 +381,11 @@ def build_aux_selection(
 def main() -> None:
     args = get_args()
     ablation = get_ablation_spec(args.ablation)
+    loss_overrides = {}
+    for lname in ["exit", "self", "spec", "state", "ov", "utility", "vert", "pkt", "mtp"]:
+        val = getattr(args, f"lambda_{lname}", None)
+        if val is not None:
+            loss_overrides[f"lambda_{lname}"] = val
     loss_cfg = EHATLossConfig(
         context_target_mode=args.context_target_mode,
         context_oracle_fraction=args.context_oracle_fraction,
@@ -346,6 +393,9 @@ def main() -> None:
         context_oracle_horizon=args.context_oracle_horizon,
         context_oracle_chunk_size=args.context_oracle_chunk_size,
         rollout_row_chunk_size=args.rollout_row_chunk_size,
+        detach_aux_backbone=args.detach_aux_backbone,
+        aux_warmup_steps=args.aux_warmup_steps,
+        **loss_overrides,
     )
     device, rank, world_size, master_process = setup_distributed()
     try:
@@ -357,12 +407,54 @@ def main() -> None:
             return nullcontext()
 
         backbone, model = build_backbone_and_ehat(args)
+
+        # Load backbone weights from a pretrained checkpoint
+        if args.init_from_checkpoint:
+            ckpt = torch.load(args.init_from_checkpoint, map_location="cpu", weights_only=False)
+            ckpt_state = ckpt["model"]
+            # Strip _orig_mod. prefix from compiled model checkpoints
+            cleaned = {}
+            for k, v in ckpt_state.items():
+                clean_key = k.replace("_orig_mod.", "")
+                cleaned[clean_key] = v
+            # Filter out keys with shape mismatches before loading
+            current_state = model.state_dict()
+            filtered = {}
+            skipped = []
+            for k, v in cleaned.items():
+                if k in current_state and current_state[k].shape != v.shape:
+                    skipped.append(k)
+                else:
+                    filtered[k] = v
+            missing, unexpected = model.load_state_dict(filtered, strict=False)
+            loaded_count = len(filtered) - len(unexpected)
+            if master_process:
+                print(f"Loaded {loaded_count}/{len(cleaned)} params from {args.init_from_checkpoint}")
+                if skipped:
+                    print(f"  Skipped {len(skipped)} shape-mismatched keys: {skipped[:5]}")
+                if missing:
+                    print(f"  Missing keys ({len(missing)}): {missing[:5]}...")
+                if unexpected:
+                    print(f"  Unexpected keys ({len(unexpected)}): {unexpected[:5]}...")
+
+        # Freeze backbone parameters if requested
+        if args.freeze_backbone:
+            for name, param in model.named_parameters():
+                if name.startswith("backbone."):
+                    param.requires_grad = False
+            if master_process:
+                trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                total = sum(p.numel() for p in model.parameters())
+                print(f"Frozen backbone. Trainable: {trainable:,} / {total:,} params")
+
         model.configure_runtime(ablation)
         model = model.to(device)
         if args.compile_model and hasattr(torch, "compile"):
             model = torch.compile(model)
 
         ddp_model = DDP(model, device_ids=[device.index], find_unused_parameters=True) if torch.distributed.is_initialized() else model
+        if isinstance(ddp_model, DDP):
+            ddp_model._set_static_graph()
         raw_model = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
 
         if args.total_batch_size % (args.device_batch_size * world_size) != 0:
@@ -376,6 +468,7 @@ def main() -> None:
             weight_decay=args.weight_decay,
             muon_lr_factor=args.muon_lr_factor,
             muon_momentum=args.muon_momentum,
+            backbone_lr_factor=args.backbone_lr_factor,
         )
         context_replay = None
         if (
@@ -472,7 +565,8 @@ def main() -> None:
                 val_total = maybe_average(val_total / args.val_max_steps)
                 for key in list(val_metrics):
                     val_metrics[key] /= args.val_max_steps
-                print0(f"step {step:5d} | val loss {val_total.item():.4f}")
+                val_lm_str = f" | val lm {val_metrics.get('loss_lm', 0.0):.4f}" if 'loss_lm' in val_metrics else ""
+                print0(f"step {step:5d} | val loss {val_total.item():.4f}{val_lm_str}")
                 if master_process:
                     wandb_logger.log(
                         {"val/loss": val_total.item(), **{f"val/{k}": v for k, v in val_metrics.items()}},
@@ -506,6 +600,7 @@ def main() -> None:
                             teacher_force_ratio=teacher_force_ratio,
                             stochastic_depth=ablation.enable_depth_dropout,
                             aux_selection=aux_selection,
+                            detach_aux_backbone=args.detach_aux_backbone,
                         )
                         loss, train_metrics = compute_ehat_losses(
                             raw_model,
@@ -515,6 +610,7 @@ def main() -> None:
                             ablation,
                             loss_cfg,
                             collect_metrics=master_process,
+                            step=step,
                         )
                         if context_replay is not None:
                             replay_loss, replay_metrics = compute_context_replay_loss(
@@ -572,6 +668,7 @@ def main() -> None:
                 optimizer_name=args.optimizer,
                 muon_lr_factor=args.muon_lr_factor,
                 muon_momentum=args.muon_momentum,
+                backbone_lr_factor=args.backbone_lr_factor,
             )
             for optimizer in optimizers:
                 optimizer.step()

@@ -50,6 +50,20 @@ CONTEXT_ORACLE_REPLAY_WEIGHT="${CONTEXT_ORACLE_REPLAY_WEIGHT:-1.0}"
 AUX_LOSS_FRACTION="${AUX_LOSS_FRACTION:-0.25}"
 AUX_LOSS_MAX_SAMPLES="${AUX_LOSS_MAX_SAMPLES:-0}"
 ROLLOUT_ROW_CHUNK_SIZE="${ROLLOUT_ROW_CHUNK_SIZE:-256}"
+DETACH_AUX_BACKBONE="${DETACH_AUX_BACKBONE:-0}"
+AUX_WARMUP_STEPS="${AUX_WARMUP_STEPS:-0}"
+LAMBDA_EXIT="${LAMBDA_EXIT:-}"
+LAMBDA_SELF="${LAMBDA_SELF:-}"
+LAMBDA_SPEC="${LAMBDA_SPEC:-}"
+LAMBDA_STATE="${LAMBDA_STATE:-}"
+LAMBDA_OV="${LAMBDA_OV:-}"
+LAMBDA_UTILITY="${LAMBDA_UTILITY:-}"
+LAMBDA_VERT="${LAMBDA_VERT:-}"
+LAMBDA_PKT="${LAMBDA_PKT:-}"
+LAMBDA_MTP="${LAMBDA_MTP:-}"
+INIT_FROM_CHECKPOINT="${INIT_FROM_CHECKPOINT:-}"
+FREEZE_BACKBONE="${FREEZE_BACKBONE:-0}"
+BACKBONE_LR_FACTOR="${BACKBONE_LR_FACTOR:-1.0}"
 INIT_FROM_HF="${INIT_FROM_HF:-}"
 COMPILE_MODEL="${COMPILE_MODEL:-0}"
 QK_NORM="${QK_NORM:-}"
@@ -123,11 +137,34 @@ fi
 if [[ "$LATENT_DIM" != "0" ]]; then
   ARGS+=(--latent-dim "$LATENT_DIM")
 fi
+if [[ -n "$INIT_FROM_CHECKPOINT" ]]; then
+  ARGS+=(--init-from-checkpoint "$INIT_FROM_CHECKPOINT")
+fi
+if [[ "$FREEZE_BACKBONE" == "1" ]]; then
+  ARGS+=(--freeze-backbone)
+fi
+if [[ "$BACKBONE_LR_FACTOR" != "1.0" ]]; then
+  ARGS+=(--backbone-lr-factor "$BACKBONE_LR_FACTOR")
+fi
 if [[ -n "$INIT_FROM_HF" ]]; then
   ARGS+=(--init-from-hf "$INIT_FROM_HF")
 fi
+for lvar in EXIT SELF SPEC STATE OV UTILITY VERT PKT MTP; do
+  lval_var="LAMBDA_${lvar}"
+  lval="${!lval_var}"
+  if [[ -n "$lval" ]]; then
+    lname=$(echo "$lvar" | tr '[:upper:]' '[:lower:]')
+    ARGS+=(--lambda-${lname} "$lval")
+  fi
+done
 if [[ "$COMPILE_MODEL" == "1" ]]; then
   ARGS+=(--compile-model)
+fi
+if [[ "$DETACH_AUX_BACKBONE" == "1" ]]; then
+  ARGS+=(--detach-aux-backbone)
+fi
+if [[ "$AUX_WARMUP_STEPS" != "0" ]]; then
+  ARGS+=(--aux-warmup-steps "$AUX_WARMUP_STEPS")
 fi
 if [[ "$WANDB" == "1" ]]; then
   ARGS+=(--wandb)
