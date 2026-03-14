@@ -39,6 +39,7 @@ class EHATLossConfig:
     context_oracle_max_samples: int = 0
     context_oracle_horizon: int = 8
     context_oracle_chunk_size: int = 16
+    rollout_row_chunk_size: int = 256
 
 
 def linear_anneal(
@@ -92,6 +93,28 @@ def _record_metric(
         metrics[key] = float(value.detach())
     else:
         metrics[key] = float(value)
+
+
+def _chunk_size_for_rows(num_rows: int, chunk_size: int) -> int:
+    if chunk_size <= 0:
+        return num_rows
+    return min(chunk_size, num_rows)
+
+
+def _project_rollout_rows(
+    model,
+    bucket: int,
+    latent_rows: torch.Tensor,
+    row_chunk_size: int,
+):
+    if latent_rows.numel() == 0:
+        return
+    chunk = _chunk_size_for_rows(latent_rows.size(0), row_chunk_size)
+    readout = model.readouts[str(bucket)]
+    for start in range(0, latent_rows.size(0), chunk):
+        end = min(start + chunk, latent_rows.size(0))
+        hidden = readout(latent_rows[start:end])
+        yield start, end, model.backbone.project_exit_logits(hidden)
 
 
 def _js_divergence_from_logits(p_logits: torch.Tensor, q_logits: torch.Tensor) -> torch.Tensor:
@@ -198,6 +221,61 @@ def compute_proxy_context_target_sparse(
     return torch.log1p(context)
 
 
+def _compute_step_ce_and_argmax(
+    model,
+    bucket: int,
+    latent: torch.Tensor,
+    target: torch.Tensor,
+    row_chunk_size: int,
+    *,
+    need_argmax: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    flat_latent = latent.reshape(-1, latent.size(-1))
+    flat_target = target.reshape(-1)
+    ce = flat_target.new_zeros(flat_target.shape, dtype=torch.float32)
+    argmax = (
+        flat_target.new_empty(flat_target.shape, dtype=torch.long)
+        if need_argmax
+        else None
+    )
+    for start, end, logits in _project_rollout_rows(
+        model,
+        bucket,
+        flat_latent,
+        row_chunk_size,
+    ):
+        ce[start:end] = _token_ce_sparse(logits, flat_target[start:end]).float()
+        if argmax is not None:
+            argmax[start:end] = logits.argmax(dim=-1)
+    return ce.view_as(target), None if argmax is None else argmax.view_as(target)
+
+
+def _compute_overlap_from_latents(
+    model,
+    bucket: int,
+    current_latent: torch.Tensor,
+    previous_latent: torch.Tensor,
+    row_chunk_size: int,
+) -> torch.Tensor:
+    flat_current = current_latent.reshape(-1, current_latent.size(-1))
+    flat_previous = previous_latent.reshape(-1, previous_latent.size(-1))
+    total = flat_current.new_zeros((), dtype=torch.float32)
+    count = 0
+    for start, end, curr_logits in _project_rollout_rows(
+        model,
+        bucket,
+        flat_current,
+        row_chunk_size,
+    ):
+        prev_chunk = flat_previous[start:end]
+        prev_logits = model.backbone.project_exit_logits(model.readouts[str(bucket)](prev_chunk))
+        total = total + _js_divergence_from_logits(curr_logits, prev_logits.detach()).sum()
+        count += curr_logits.size(0)
+    if count == 0:
+        return total
+    return total / count
+
+
 def compute_ehat_losses(
     model,
     outputs,
@@ -254,17 +332,59 @@ def compute_ehat_losses(
             _record_metric(metrics, collect_metrics, f"loss_self_b{bucket}", self_loss)
 
             if ablation.enable_utility_head:
-                if aux_selection is None:
-                    utility_target = compute_rollout_acceptance(seq.logits, outputs.backbone.logits)
+                if seq.logits:
+                    if aux_selection is None:
+                        utility_target = compute_rollout_acceptance(seq.logits, outputs.backbone.logits)
+                    else:
+                        utility_target = compute_rollout_acceptance_sparse(
+                            seq,
+                            outputs.backbone.logits,
+                            aux_selection.num_tokens,
+                        )
                 else:
-                    utility_target = compute_rollout_acceptance_sparse(
-                        seq,
-                        outputs.backbone.logits,
-                        aux_selection.num_tokens,
-                    )
+                    final_argmax = outputs.backbone.logits.argmax(dim=-1)
+                    if aux_selection is None:
+                        utility_target = final_argmax.new_zeros(final_argmax.shape, dtype=torch.float32)
+                        alive = final_argmax.new_ones(final_argmax.shape, dtype=torch.float32)
+                        for step_idx, latent_step in enumerate(seq.latents):
+                            target_slice = final_argmax[:, step_idx : step_idx + latent_step.size(1)]
+                            _, argmax = _compute_step_ce_and_argmax(
+                                model,
+                                bucket,
+                                latent_step,
+                                target_slice,
+                                loss_cfg.rollout_row_chunk_size,
+                                need_argmax=True,
+                            )
+                            compare = argmax.eq(target_slice).float()
+                            current = alive[:, : compare.size(1)] * compare
+                            utility_target[:, : compare.size(1)] += current
+                            alive[:, : compare.size(1)] = current
+                    else:
+                        utility_target = final_argmax.new_zeros((aux_selection.num_tokens,), dtype=torch.float32)
+                        alive = final_argmax.new_ones((aux_selection.num_tokens,), dtype=torch.float32)
+                        for latent_step, batch_indices, positions, sample_indices in zip(
+                            seq.latents,
+                            seq.batch_indices,
+                            seq.positions,
+                            seq.sample_indices,
+                        ):
+                            target_tokens = final_argmax[batch_indices, positions]
+                            _, argmax = _compute_step_ce_and_argmax(
+                                model,
+                                bucket,
+                                latent_step,
+                                target_tokens,
+                                loss_cfg.rollout_row_chunk_size,
+                                need_argmax=True,
+                            )
+                            compare = argmax.eq(target_tokens).float()
+                            current = alive[sample_indices] * compare
+                            utility_target[sample_indices] += current
+                            alive[sample_indices] = current
                 utility_loss = F.huber_loss(
                     outputs.utility_values[bucket],
-                    utility_target.detach() / max(len(seq.logits), 1),
+                    utility_target.detach() / max(len(seq.latents), 1),
                 )
                 total = total + loss_cfg.lambda_utility * utility_loss
                 _record_metric(metrics, collect_metrics, f"loss_utility_b{bucket}", utility_loss)
@@ -272,21 +392,35 @@ def compute_ehat_losses(
             spec_losses = []
             state_losses = []
             overlap_losses = []
-            for step_idx, logits in enumerate(seq.logits):
+            for step_idx, latent_step in enumerate(seq.latents):
                 if aux_selection is None:
-                    target = targets[:, step_idx : step_idx + logits.size(1)]
-                    spec_loss = F.cross_entropy(
-                        logits.reshape(-1, logits.size(-1)),
-                        target.reshape(-1),
-                        ignore_index=-1,
-                    )
+                    target = targets[:, step_idx : step_idx + latent_step.size(1)]
                 else:
                     target = targets[seq.batch_indices[step_idx], seq.positions[step_idx]]
-                    spec_loss = _token_ce_sparse(logits, target).mean()
+                if seq.logits:
+                    logits = seq.logits[step_idx]
+                    if aux_selection is None:
+                        spec_loss = F.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)),
+                            target.reshape(-1),
+                            ignore_index=-1,
+                        )
+                    else:
+                        spec_loss = _token_ce_sparse(logits, target).mean()
+                else:
+                    step_ce, _ = _compute_step_ce_and_argmax(
+                        model,
+                        bucket,
+                        latent_step,
+                        target,
+                        loss_cfg.rollout_row_chunk_size,
+                        need_argmax=False,
+                    )
+                    spec_loss = step_ce.mean()
                 spec_losses.append((loss_cfg.horizon_gamma**step_idx) * spec_loss)
                 if step_idx > 0:
                     if aux_selection is None:
-                        target_latent = outputs.latents[bucket][:, step_idx : step_idx + logits.size(1)]
+                        target_latent = outputs.latents[bucket][:, step_idx : step_idx + latent_step.size(1)]
                     else:
                         target_latent = outputs.latents[bucket][
                             seq.batch_indices[step_idx],
@@ -294,15 +428,27 @@ def compute_ehat_losses(
                         ]
                     state_losses.append(
                         (loss_cfg.horizon_gamma**step_idx)
-                        * F.mse_loss(seq.latents[step_idx], target_latent.detach())
+                        * F.mse_loss(latent_step, target_latent.detach())
                     )
-                    curr_logits = logits
                     if aux_selection is None:
-                        prev_logits = seq.logits[step_idx - 1][:, 1 : 1 + logits.size(1)]
-                        if curr_logits.numel() > 0 and prev_logits.numel() > 0:
+                        if seq.logits:
+                            curr_logits = seq.logits[step_idx]
+                            prev_logits = seq.logits[step_idx - 1][:, 1 : 1 + curr_logits.size(1)]
+                            if curr_logits.numel() > 0 and prev_logits.numel() > 0:
+                                overlap_losses.append(
+                                    (loss_cfg.horizon_gamma**step_idx)
+                                    * _js_divergence_from_logits(curr_logits, prev_logits.detach()).mean()
+                                )
+                        elif loss_cfg.lambda_ov > 0:
                             overlap_losses.append(
                                 (loss_cfg.horizon_gamma**step_idx)
-                                * _js_divergence_from_logits(curr_logits, prev_logits.detach()).mean()
+                                * _compute_overlap_from_latents(
+                                    model,
+                                    bucket,
+                                    latent_step,
+                                    seq.latents[step_idx - 1][:, 1 : 1 + latent_step.size(1)],
+                                    loss_cfg.rollout_row_chunk_size,
+                                )
                             )
             if spec_losses:
                 spec_loss_total = torch.stack(spec_losses).sum()
@@ -384,21 +530,66 @@ def compute_ehat_losses(
                 _record_metric(metrics, collect_metrics, f"loss_vert_{lower}_{upper}", vert_loss)
 
                 if lower in outputs.rollout:
-                    if aux_selection is None:
-                        proxy_context_target = compute_proxy_context_target(
-                            outputs.rollout[lower].logits,
-                            outputs.backbone.logits,
-                            targets,
-                            gamma=loss_cfg.context_gamma,
-                        )
+                    if outputs.rollout[lower].logits:
+                        if aux_selection is None:
+                            proxy_context_target = compute_proxy_context_target(
+                                outputs.rollout[lower].logits,
+                                outputs.backbone.logits,
+                                targets,
+                                gamma=loss_cfg.context_gamma,
+                            )
+                        else:
+                            proxy_context_target = compute_proxy_context_target_sparse(
+                                outputs.rollout[lower],
+                                outputs.backbone.logits,
+                                targets,
+                                gamma=loss_cfg.context_gamma,
+                                num_samples=aux_selection.num_tokens,
+                            )
                     else:
-                        proxy_context_target = compute_proxy_context_target_sparse(
-                            outputs.rollout[lower],
-                            outputs.backbone.logits,
-                            targets,
-                            gamma=loss_cfg.context_gamma,
-                            num_samples=aux_selection.num_tokens,
-                        )
+                        if aux_selection is None:
+                            proxy_context_target = final_ce.new_zeros(final_ce.shape)
+                            for step_idx, latent_step in enumerate(outputs.rollout[lower].latents):
+                                target_step = targets[:, step_idx : step_idx + latent_step.size(1)]
+                                q_ce, _ = _compute_step_ce_and_argmax(
+                                    model,
+                                    lower,
+                                    latent_step,
+                                    target_step,
+                                    loss_cfg.rollout_row_chunk_size,
+                                    need_argmax=False,
+                                )
+                                p_ce = final_ce[:, step_idx : step_idx + latent_step.size(1)]
+                                proxy_context_target[:, : latent_step.size(1)] += (
+                                    (loss_cfg.context_gamma**step_idx) * F.relu(q_ce - p_ce)
+                                )
+                            proxy_context_target = torch.log1p(proxy_context_target)
+                        else:
+                            proxy_context_target = final_ce.new_zeros((aux_selection.num_tokens,))
+                            for step_idx, latent_step in enumerate(outputs.rollout[lower].latents):
+                                target_step = targets[
+                                    outputs.rollout[lower].batch_indices[step_idx],
+                                    outputs.rollout[lower].positions[step_idx],
+                                ]
+                                q_ce, _ = _compute_step_ce_and_argmax(
+                                    model,
+                                    lower,
+                                    latent_step,
+                                    target_step,
+                                    loss_cfg.rollout_row_chunk_size,
+                                    need_argmax=False,
+                                )
+                                p_ce = _token_ce_sparse(
+                                    outputs.backbone.logits[
+                                        outputs.rollout[lower].batch_indices[step_idx],
+                                        outputs.rollout[lower].positions[step_idx],
+                                    ],
+                                    target_step,
+                                ).float()
+                                proxy_context_target[outputs.rollout[lower].sample_indices[step_idx]] += (
+                                    (loss_cfg.context_gamma**step_idx) * F.relu(q_ce - p_ce)
+                                )
+                            proxy_context_target = torch.log1p(proxy_context_target)
                 else:
                     if aux_selection is None:
                         proxy_context_target = final_ce.new_zeros(final_ce.shape)

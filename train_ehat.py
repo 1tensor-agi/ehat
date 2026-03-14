@@ -99,6 +99,7 @@ class TrainEHATArgs:
     context_oracle_replay_weight: float
     aux_loss_fraction: float
     aux_loss_max_samples: int
+    rollout_row_chunk_size: int
 
 
 def get_args() -> TrainEHATArgs:
@@ -174,6 +175,7 @@ def get_args() -> TrainEHATArgs:
     parser.add_argument("--context-oracle-replay-weight", type=float, default=1.0)
     parser.add_argument("--aux-loss-fraction", type=float, default=0.25)
     parser.add_argument("--aux-loss-max-samples", type=int, default=0)
+    parser.add_argument("--rollout-row-chunk-size", type=int, default=256)
     args = parser.parse_args()
     return TrainEHATArgs(
         train_bin=args.train_bin,
@@ -231,6 +233,7 @@ def get_args() -> TrainEHATArgs:
         context_oracle_replay_weight=args.context_oracle_replay_weight,
         aux_loss_fraction=args.aux_loss_fraction,
         aux_loss_max_samples=args.aux_loss_max_samples,
+        rollout_row_chunk_size=args.rollout_row_chunk_size,
     )
 
 
@@ -337,6 +340,7 @@ def main() -> None:
         context_oracle_max_samples=args.context_oracle_max_samples,
         context_oracle_horizon=args.context_oracle_horizon,
         context_oracle_chunk_size=args.context_oracle_chunk_size,
+        rollout_row_chunk_size=args.rollout_row_chunk_size,
     )
     device, rank, world_size, master_process = setup_distributed()
     try:

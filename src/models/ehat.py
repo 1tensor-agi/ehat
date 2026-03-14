@@ -278,6 +278,7 @@ class EHATForwardPlan:
     compute_utility_values: bool = False
     compute_event_core: bool = False
     compute_mtp: bool = False
+    store_rollout_logits: bool = False
 
     @property
     def needs_bucket_hiddens(self) -> bool:
@@ -452,6 +453,7 @@ class EHATModel(nn.Module):
             compute_utility_values=ablation.enable_utility_head,
             compute_event_core=ablation.enable_stage_c,
             compute_mtp=ablation.enable_mtp_baseline,
+            store_rollout_logits=False,
         )
 
     def configure_runtime(self, ablation) -> EHATForwardPlan:
@@ -514,16 +516,21 @@ class EHATModel(nn.Module):
         latent0: torch.Tensor,
         targets: Optional[torch.Tensor],
         teacher_force_ratio: float,
+        store_logits: bool,
     ) -> RolloutSequence:
         seq = RolloutSequence()
         adapter = self.advance_adapters[str(bucket)]
         readout = self.readouts[str(bucket)]
         latent = latent0
         for step in range(self.config.max_horizon):
-            hidden = readout(latent)
-            logits = self.backbone.project_exit_logits(hidden)
+            logits = None
+            need_pred_logits = targets is None or teacher_force_ratio < 1.0
+            if store_logits or need_pred_logits:
+                hidden = readout(latent)
+                logits = self.backbone.project_exit_logits(hidden)
             seq.latents.append(latent)
-            seq.logits.append(logits)
+            if store_logits and logits is not None:
+                seq.logits.append(logits)
             next_len = latent.size(1) - 1
             if next_len <= 0 or step + 1 >= self.config.max_horizon:
                 break
@@ -533,7 +540,7 @@ class EHATModel(nn.Module):
                 teacher_tokens = None
             token_emb = self.mixed_teacher_embedding(
                 teacher_tokens,
-                logits[:, :next_len],
+                logits[:, :next_len] if logits is not None else latent.new_empty(0),
                 teacher_force_ratio=teacher_force_ratio,
             )
             latent = adapter(latent[:, :next_len], token_emb, relpos_index=step + 1)
@@ -546,6 +553,7 @@ class EHATModel(nn.Module):
         selection: AuxTokenSelection,
         targets: Optional[torch.Tensor],
         teacher_force_ratio: float,
+        store_logits: bool,
     ) -> RolloutSequence:
         seq = RolloutSequence()
         adapter = self.advance_adapters[str(bucket)]
@@ -561,10 +569,14 @@ class EHATModel(nn.Module):
         for step in range(self.config.max_horizon):
             if latent.numel() == 0:
                 break
-            hidden = readout(latent)
-            logits = self.backbone.project_exit_logits(hidden)
+            logits = None
+            need_pred_logits = targets is None or teacher_force_ratio < 1.0
+            if store_logits or need_pred_logits:
+                hidden = readout(latent)
+                logits = self.backbone.project_exit_logits(hidden)
             seq.latents.append(latent)
-            seq.logits.append(logits)
+            if store_logits and logits is not None:
+                seq.logits.append(logits)
             seq.batch_indices.append(active_batch)
             seq.positions.append(active_positions)
             seq.sample_indices.append(active_sample_indices)
@@ -582,7 +594,7 @@ class EHATModel(nn.Module):
                 teacher_tokens = None
             token_emb = self.mixed_teacher_embedding(
                 teacher_tokens,
-                logits[alive].unsqueeze(1),
+                logits[alive].unsqueeze(1) if logits is not None else latent.new_empty(0),
                 teacher_force_ratio=teacher_force_ratio,
             )
             latent = adapter(
@@ -653,6 +665,10 @@ class EHATModel(nn.Module):
         plan = self.runtime_plan if forward_plan is None else forward_plan
         if plan.compute_event_core:
             aux_selection = None
+        if targets is None:
+            store_rollout_logits = True
+        else:
+            store_rollout_logits = plan.store_rollout_logits
         backbone_out = self.backbone(
             input_ids,
             targets,
@@ -687,6 +703,7 @@ class EHATModel(nn.Module):
                     latent0=latents[bucket],
                     targets=targets,
                     teacher_force_ratio=teacher_force_ratio,
+                    store_logits=store_rollout_logits,
                 )
             else:
                 seq = self.rollout_bucket_sparse(
@@ -695,6 +712,7 @@ class EHATModel(nn.Module):
                     selection=aux_selection,
                     targets=targets,
                     teacher_force_ratio=teacher_force_ratio,
+                    store_logits=store_rollout_logits,
                 )
             rollout[bucket] = seq
             if plan.compute_self_values and bucket in feature_tensors:
