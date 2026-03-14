@@ -4,13 +4,20 @@ from .bucketed_backbone import (
     BucketedTransformerOutput,
     FreezeAfterBucketBatch,
 )
-from .ehat import EHATForwardOutput, EHATForwardPlan, EHATModel, EHATModelConfig
+from .ehat import (
+    AuxTokenSelection,
+    EHATForwardOutput,
+    EHATForwardPlan,
+    EHATModel,
+    EHATModelConfig,
+)
 
 __all__ = [
     "BucketedGPT",
     "BucketedGPTConfig",
     "BucketedTransformerOutput",
     "FreezeAfterBucketBatch",
+    "AuxTokenSelection",
     "EHATForwardOutput",
     "EHATForwardPlan",
     "EHATModel",

@@ -249,6 +249,19 @@ class EHATModelConfig:
 class RolloutSequence:
     latents: list[torch.Tensor] = field(default_factory=list)
     logits: list[torch.Tensor] = field(default_factory=list)
+    batch_indices: list[torch.Tensor] = field(default_factory=list)
+    positions: list[torch.Tensor] = field(default_factory=list)
+    sample_indices: list[torch.Tensor] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AuxTokenSelection:
+    batch_indices: torch.Tensor
+    positions: torch.Tensor
+
+    @property
+    def num_tokens(self) -> int:
+        return int(self.batch_indices.numel())
 
 
 @dataclass(frozen=True)
@@ -280,6 +293,7 @@ class EHATForwardOutput:
     backbone: BucketedTransformerOutput
     latents: dict[int, torch.Tensor]
     rollout: dict[int, RolloutSequence]
+    aux_selection: Optional[AuxTokenSelection]
     self_values: dict[int, torch.Tensor]
     utility_values: dict[int, torch.Tensor]
     feature_tensors: dict[int, torch.Tensor]
@@ -457,6 +471,13 @@ class EHATModel(nn.Module):
         latent_norm = latent.norm(dim=-1, keepdim=True)
         return torch.cat([latent, entropy, max_prob, margin, latent_norm], dim=-1)
 
+    @staticmethod
+    def gather_token_rows(
+        values: torch.Tensor,
+        selection: AuxTokenSelection,
+    ) -> torch.Tensor:
+        return values[selection.batch_indices, selection.positions]
+
     def project_latents(
         self,
         backbone_out: BucketedTransformerOutput,
@@ -518,6 +539,62 @@ class EHATModel(nn.Module):
             latent = adapter(latent[:, :next_len], token_emb, relpos_index=step + 1)
         return seq
 
+    def rollout_bucket_sparse(
+        self,
+        bucket: int,
+        latent0: torch.Tensor,
+        selection: AuxTokenSelection,
+        targets: Optional[torch.Tensor],
+        teacher_force_ratio: float,
+    ) -> RolloutSequence:
+        seq = RolloutSequence()
+        adapter = self.advance_adapters[str(bucket)]
+        readout = self.readouts[str(bucket)]
+        latent = latent0
+        active_batch = selection.batch_indices
+        active_positions = selection.positions
+        active_sample_indices = torch.arange(
+            selection.num_tokens,
+            device=selection.batch_indices.device,
+        )
+
+        for step in range(self.config.max_horizon):
+            if latent.numel() == 0:
+                break
+            hidden = readout(latent)
+            logits = self.backbone.project_exit_logits(hidden)
+            seq.latents.append(latent)
+            seq.logits.append(logits)
+            seq.batch_indices.append(active_batch)
+            seq.positions.append(active_positions)
+            seq.sample_indices.append(active_sample_indices)
+            if step + 1 >= self.config.max_horizon:
+                break
+            next_positions = active_positions + 1
+            alive = next_positions < self.backbone.config.block_size
+            if targets is not None:
+                alive = alive & (next_positions < targets.size(1))
+            if not alive.any():
+                break
+            if targets is not None:
+                teacher_tokens = targets[active_batch[alive], active_positions[alive]].unsqueeze(1)
+            else:
+                teacher_tokens = None
+            token_emb = self.mixed_teacher_embedding(
+                teacher_tokens,
+                logits[alive].unsqueeze(1),
+                teacher_force_ratio=teacher_force_ratio,
+            )
+            latent = adapter(
+                latent[alive].unsqueeze(1),
+                token_emb,
+                relpos_index=step + 1,
+            ).squeeze(1)
+            active_batch = active_batch[alive]
+            active_positions = next_positions[alive]
+            active_sample_indices = active_sample_indices[alive]
+        return seq
+
     def compute_event_logits(
         self,
         lower_latent: torch.Tensor,
@@ -571,8 +648,11 @@ class EHATModel(nn.Module):
         stochastic_depth: bool = False,
         event_threshold: Optional[float] = None,
         forward_plan: Optional[EHATForwardPlan] = None,
+        aux_selection: Optional[AuxTokenSelection] = None,
     ) -> EHATForwardOutput:
         plan = self.runtime_plan if forward_plan is None else forward_plan
+        if plan.compute_event_core:
+            aux_selection = None
         backbone_out = self.backbone(
             input_ids,
             targets,
@@ -591,20 +671,31 @@ class EHATModel(nn.Module):
         for bucket in plan.feature_buckets:
             if bucket not in latents or bucket not in backbone_out.exit_logits:
                 continue
-            feature_tensors[bucket] = self.build_features(
-                latents[bucket],
-                backbone_out.exit_logits[bucket],
-            )
+            bucket_latent = latents[bucket]
+            bucket_logits = backbone_out.exit_logits[bucket]
+            if aux_selection is not None:
+                bucket_latent = self.gather_token_rows(bucket_latent, aux_selection)
+                bucket_logits = self.gather_token_rows(bucket_logits, aux_selection)
+            feature_tensors[bucket] = self.build_features(bucket_latent, bucket_logits)
 
         for bucket in plan.rollout_buckets:
             if bucket not in latents:
                 continue
-            seq = self.rollout_bucket(
-                bucket=bucket,
-                latent0=latents[bucket],
-                targets=targets,
-                teacher_force_ratio=teacher_force_ratio,
-            )
+            if aux_selection is None:
+                seq = self.rollout_bucket(
+                    bucket=bucket,
+                    latent0=latents[bucket],
+                    targets=targets,
+                    teacher_force_ratio=teacher_force_ratio,
+                )
+            else:
+                seq = self.rollout_bucket_sparse(
+                    bucket=bucket,
+                    latent0=self.gather_token_rows(latents[bucket], aux_selection),
+                    selection=aux_selection,
+                    targets=targets,
+                    teacher_force_ratio=teacher_force_ratio,
+                )
             rollout[bucket] = seq
             if plan.compute_self_values and bucket in feature_tensors:
                 self_values[bucket] = self.self_heads[str(bucket)](feature_tensors[bucket])
@@ -619,7 +710,10 @@ class EHATModel(nn.Module):
             if lower not in latents or upper not in latents:
                 continue
             pair_key = self._pair_key(lower, upper)
-            vert_pred = self.vertical_transports[pair_key](latents[lower])
+            lower_latent = latents[lower]
+            if aux_selection is not None:
+                lower_latent = self.gather_token_rows(lower_latent, aux_selection)
+            vert_pred = self.vertical_transports[pair_key](lower_latent)
             transport_predictions[(lower, upper)] = vert_pred
             if (lower, upper) in plan.packet_pairs:
                 lower_features = feature_tensors[lower]
@@ -660,6 +754,7 @@ class EHATModel(nn.Module):
             backbone=backbone_out,
             latents=latents,
             rollout=rollout,
+            aux_selection=aux_selection,
             self_values=self_values,
             utility_values=utility_values,
             feature_tensors=feature_tensors,

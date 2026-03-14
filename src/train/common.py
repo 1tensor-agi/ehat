@@ -361,19 +361,26 @@ def refresh_context_oracle_replay(
     chunk_size: int,
 ) -> dict[str, float]:
     metrics: dict[str, float] = {}
-    if sample_fraction <= 0.0 or max_samples == 0:
+    aux_selection = outputs.aux_selection
+    if aux_selection is None and (sample_fraction <= 0.0 or max_samples == 0):
         return metrics
     for lower, _upper in model.vertical_pairs:
         features = outputs.feature_tensors.get(lower)
         if features is None:
             continue
-        batch_indices, positions = sample_context_positions(
-            targets,
-            sample_fraction=sample_fraction,
-            max_samples=max_samples,
-        )
-        if batch_indices.numel() == 0:
-            continue
+        if aux_selection is not None:
+            batch_indices = aux_selection.batch_indices
+            positions = aux_selection.positions
+            replay_features = features
+        else:
+            batch_indices, positions = sample_context_positions(
+                targets,
+                sample_fraction=sample_fraction,
+                max_samples=max_samples,
+            )
+            if batch_indices.numel() == 0:
+                continue
+            replay_features = features[batch_indices, positions]
         values = compute_context_oracle_at_positions(
             model.backbone,
             input_ids,
@@ -388,7 +395,7 @@ def refresh_context_oracle_replay(
         )
         count = replay_buffer.add(
             lower,
-            features[batch_indices, positions].detach().float().cpu(),
+            replay_features.detach().float().cpu(),
             values.detach().float().cpu(),
         )
         metrics[f"ctx_replay_added_b{lower}"] = float(count)

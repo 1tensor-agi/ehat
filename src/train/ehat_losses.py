@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from src.eval import compute_sampled_context_oracle_map
+from src.eval import compute_context_oracle_at_positions, compute_sampled_context_oracle_map
 
 from .ablations import EHATAblationSpec
 
@@ -106,6 +106,15 @@ def _js_divergence_from_logits(p_logits: torch.Tensor, q_logits: torch.Tensor) -
     return 0.5 * (kl_pm + kl_qm)
 
 
+def _token_ce_sparse(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    return F.cross_entropy(
+        logits,
+        targets,
+        reduction="none",
+        ignore_index=-1,
+    )
+
+
 def compute_rollout_acceptance(
     rollout_logits: list[torch.Tensor],
     final_logits: torch.Tensor,
@@ -126,6 +135,29 @@ def compute_rollout_acceptance(
     return accepted
 
 
+def compute_rollout_acceptance_sparse(
+    rollout,
+    final_logits: torch.Tensor,
+    num_samples: int,
+) -> torch.Tensor:
+    if not rollout.logits:
+        return final_logits.new_zeros((num_samples,), dtype=torch.float32)
+    final_argmax = final_logits.argmax(dim=-1)
+    accepted = final_logits.new_zeros((num_samples,), dtype=torch.float32)
+    alive = final_logits.new_ones((num_samples,), dtype=torch.float32)
+    for logits, batch_indices, positions, sample_indices in zip(
+        rollout.logits,
+        rollout.batch_indices,
+        rollout.positions,
+        rollout.sample_indices,
+    ):
+        compare = logits.argmax(dim=-1).eq(final_argmax[batch_indices, positions]).float()
+        current = alive[sample_indices] * compare
+        accepted[sample_indices] += current
+        alive[sample_indices] = current
+    return accepted
+
+
 def compute_proxy_context_target(
     rollout_logits: list[torch.Tensor],
     final_logits: torch.Tensor,
@@ -143,6 +175,29 @@ def compute_proxy_context_target(
     return torch.log1p(context)
 
 
+def compute_proxy_context_target_sparse(
+    rollout,
+    final_logits: torch.Tensor,
+    targets: torch.Tensor,
+    gamma: float,
+    num_samples: int,
+) -> torch.Tensor:
+    context = final_logits.new_zeros((num_samples,), dtype=torch.float32)
+    for step_idx, (logits, batch_indices, positions, sample_indices) in enumerate(
+        zip(
+            rollout.logits,
+            rollout.batch_indices,
+            rollout.positions,
+            rollout.sample_indices,
+        )
+    ):
+        target = targets[batch_indices, positions]
+        q_ce = _token_ce_sparse(logits, target).float()
+        p_ce = _token_ce_sparse(final_logits[batch_indices, positions], target).float()
+        context[sample_indices] += (gamma**step_idx) * F.relu(q_ce - p_ce)
+    return torch.log1p(context)
+
+
 def compute_ehat_losses(
     model,
     outputs,
@@ -156,6 +211,7 @@ def compute_ehat_losses(
     metrics: dict[str, float] = {}
     total = outputs.backbone.loss
     _record_metric(metrics, collect_metrics, "loss_lm", outputs.backbone.loss)
+    aux_selection = outputs.aux_selection
     active_draft_buckets = (
         list(model.draft_buckets)
         if ablation.utility_based_bucket_choice
@@ -182,14 +238,30 @@ def compute_ehat_losses(
             if bucket not in active_draft_buckets:
                 continue
             exit_ce = _token_ce(outputs.backbone.exit_logits[bucket], targets).float()
-            delta_self = exit_ce - final_ce
-            self_target = torch.log1p(F.relu(delta_self))
+            if aux_selection is None:
+                delta_self = exit_ce - final_ce
+                self_target = torch.log1p(F.relu(delta_self))
+            else:
+                delta_self = (
+                    exit_ce[aux_selection.batch_indices, aux_selection.positions]
+                    - final_ce[aux_selection.batch_indices, aux_selection.positions]
+                )
+                self_target = torch.log1p(F.relu(delta_self))
+            if outputs.self_values.get(bucket) is None:
+                continue
             self_loss = F.huber_loss(outputs.self_values[bucket], self_target.detach())
             total = total + loss_cfg.lambda_self * self_loss
             _record_metric(metrics, collect_metrics, f"loss_self_b{bucket}", self_loss)
 
-            utility_target = compute_rollout_acceptance(seq.logits, outputs.backbone.logits)
             if ablation.enable_utility_head:
+                if aux_selection is None:
+                    utility_target = compute_rollout_acceptance(seq.logits, outputs.backbone.logits)
+                else:
+                    utility_target = compute_rollout_acceptance_sparse(
+                        seq,
+                        outputs.backbone.logits,
+                        aux_selection.num_tokens,
+                    )
                 utility_loss = F.huber_loss(
                     outputs.utility_values[bucket],
                     utility_target.detach() / max(len(seq.logits), 1),
@@ -201,26 +273,37 @@ def compute_ehat_losses(
             state_losses = []
             overlap_losses = []
             for step_idx, logits in enumerate(seq.logits):
-                target = targets[:, step_idx : step_idx + logits.size(1)]
-                spec_loss = F.cross_entropy(
-                    logits.reshape(-1, logits.size(-1)),
-                    target.reshape(-1),
-                    ignore_index=-1,
-                )
+                if aux_selection is None:
+                    target = targets[:, step_idx : step_idx + logits.size(1)]
+                    spec_loss = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        target.reshape(-1),
+                        ignore_index=-1,
+                    )
+                else:
+                    target = targets[seq.batch_indices[step_idx], seq.positions[step_idx]]
+                    spec_loss = _token_ce_sparse(logits, target).mean()
                 spec_losses.append((loss_cfg.horizon_gamma**step_idx) * spec_loss)
                 if step_idx > 0:
-                    target_latent = outputs.latents[bucket][:, step_idx : step_idx + logits.size(1)]
+                    if aux_selection is None:
+                        target_latent = outputs.latents[bucket][:, step_idx : step_idx + logits.size(1)]
+                    else:
+                        target_latent = outputs.latents[bucket][
+                            seq.batch_indices[step_idx],
+                            seq.positions[step_idx],
+                        ]
                     state_losses.append(
                         (loss_cfg.horizon_gamma**step_idx)
                         * F.mse_loss(seq.latents[step_idx], target_latent.detach())
                     )
-                    prev_logits = seq.logits[step_idx - 1][:, 1 : 1 + logits.size(1)]
                     curr_logits = logits
-                    if curr_logits.numel() > 0 and prev_logits.numel() > 0:
-                        overlap_losses.append(
-                            (loss_cfg.horizon_gamma**step_idx)
-                            * _js_divergence_from_logits(curr_logits, prev_logits.detach()).mean()
-                        )
+                    if aux_selection is None:
+                        prev_logits = seq.logits[step_idx - 1][:, 1 : 1 + logits.size(1)]
+                        if curr_logits.numel() > 0 and prev_logits.numel() > 0:
+                            overlap_losses.append(
+                                (loss_cfg.horizon_gamma**step_idx)
+                                * _js_divergence_from_logits(curr_logits, prev_logits.detach()).mean()
+                            )
             if spec_losses:
                 spec_loss_total = torch.stack(spec_losses).sum()
                 total = total + loss_cfg.lambda_spec * spec_loss_total
@@ -238,48 +321,99 @@ def compute_ehat_losses(
             exact_context_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             use_exact_context = (
                 loss_cfg.context_target_mode in {"oracle", "hybrid"}
-                and loss_cfg.context_oracle_fraction > 0.0
-                and loss_cfg.context_oracle_max_samples != 0
+                and (
+                    aux_selection is not None
+                    or (
+                        loss_cfg.context_oracle_fraction > 0.0
+                        and loss_cfg.context_oracle_max_samples != 0
+                    )
+                )
             )
             if use_exact_context:
                 for lower, _upper in model.vertical_pairs:
-                    exact_target, exact_mask, exact_samples = compute_sampled_context_oracle_map(
-                        model.backbone,
-                        input_ids,
-                        targets,
-                        outputs.backbone,
-                        bucket=lower,
-                        sample_fraction=loss_cfg.context_oracle_fraction,
-                        max_samples=loss_cfg.context_oracle_max_samples,
-                        horizon=loss_cfg.context_oracle_horizon,
-                        gamma=loss_cfg.context_gamma,
-                        chunk_size=loss_cfg.context_oracle_chunk_size,
-                    )
-                    exact_context_cache[lower] = (exact_target, exact_mask.float())
-                    _record_metric(metrics, collect_metrics, f"ctx_oracle_samples_b{lower}", exact_samples.values.numel())
+                    if aux_selection is not None:
+                        exact_values = compute_context_oracle_at_positions(
+                            model.backbone,
+                            input_ids,
+                            targets,
+                            outputs.backbone,
+                            bucket=lower,
+                            batch_indices=aux_selection.batch_indices,
+                            positions=aux_selection.positions,
+                            horizon=loss_cfg.context_oracle_horizon,
+                            gamma=loss_cfg.context_gamma,
+                            chunk_size=loss_cfg.context_oracle_chunk_size,
+                        )
+                        exact_context_cache[lower] = (
+                            exact_values,
+                            torch.ones_like(exact_values),
+                        )
+                        _record_metric(
+                            metrics,
+                            collect_metrics,
+                            f"ctx_oracle_samples_b{lower}",
+                            exact_values.numel(),
+                        )
+                    else:
+                        exact_target, exact_mask, exact_samples = compute_sampled_context_oracle_map(
+                            model.backbone,
+                            input_ids,
+                            targets,
+                            outputs.backbone,
+                            bucket=lower,
+                            sample_fraction=loss_cfg.context_oracle_fraction,
+                            max_samples=loss_cfg.context_oracle_max_samples,
+                            horizon=loss_cfg.context_oracle_horizon,
+                            gamma=loss_cfg.context_gamma,
+                            chunk_size=loss_cfg.context_oracle_chunk_size,
+                        )
+                        exact_context_cache[lower] = (exact_target, exact_mask.float())
+                        _record_metric(metrics, collect_metrics, f"ctx_oracle_samples_b{lower}", exact_samples.values.numel())
 
             for lower, upper in model.vertical_pairs:
                 vert_pred = outputs.transport_predictions[(lower, upper)]
-                upper_target = outputs.latents[upper].detach()
+                if aux_selection is None:
+                    upper_target = outputs.latents[upper].detach()
+                else:
+                    upper_target = outputs.latents[upper][
+                        aux_selection.batch_indices,
+                        aux_selection.positions,
+                    ].detach()
                 vert_loss = F.mse_loss(vert_pred, upper_target)
                 total = total + loss_cfg.lambda_vert * vert_loss
                 _record_metric(metrics, collect_metrics, f"loss_vert_{lower}_{upper}", vert_loss)
 
                 if lower in outputs.rollout:
-                    proxy_context_target = compute_proxy_context_target(
-                        outputs.rollout[lower].logits,
-                        outputs.backbone.logits,
-                        targets,
-                        gamma=loss_cfg.context_gamma,
-                    )
+                    if aux_selection is None:
+                        proxy_context_target = compute_proxy_context_target(
+                            outputs.rollout[lower].logits,
+                            outputs.backbone.logits,
+                            targets,
+                            gamma=loss_cfg.context_gamma,
+                        )
+                    else:
+                        proxy_context_target = compute_proxy_context_target_sparse(
+                            outputs.rollout[lower],
+                            outputs.backbone.logits,
+                            targets,
+                            gamma=loss_cfg.context_gamma,
+                            num_samples=aux_selection.num_tokens,
+                        )
                 else:
-                    proxy_context_target = final_ce.new_zeros(final_ce.shape)
+                    if aux_selection is None:
+                        proxy_context_target = final_ce.new_zeros(final_ce.shape)
+                    else:
+                        proxy_context_target = final_ce.new_zeros((aux_selection.num_tokens,))
 
                 oracle_target, oracle_mask = exact_context_cache.get(
                     lower,
                     (
-                        final_ce.new_zeros(final_ce.shape),
-                        final_ce.new_zeros(final_ce.shape),
+                        final_ce.new_zeros(final_ce.shape)
+                        if aux_selection is None
+                        else final_ce.new_zeros((aux_selection.num_tokens,)),
+                        final_ce.new_zeros(final_ce.shape)
+                        if aux_selection is None
+                        else final_ce.new_zeros((aux_selection.num_tokens,)),
                     ),
                 )
                 routing_target = proxy_context_target
@@ -338,18 +472,33 @@ def compute_ehat_losses(
                         if len(outputs.rollout[lower].latents) > 1
                         else None
                     )
-                    if first_step is None or first_step.size(1) == 0:
+                    if first_step is None or first_step.numel() == 0:
                         continue
-                    vert_pred = model.vertical_transports[model._pair_key(lower, upper)](
-                        outputs.latents[lower][:, : first_step.size(1)]
-                    )
-                    teacher_tokens = targets[:, : first_step.size(1)]
-                    teacher_emb = model.backbone.embed_tokens(teacher_tokens)
-                    rhs = model.advance_adapters[str(upper)](
-                        vert_pred,
-                        teacher_emb,
-                        relpos_index=1,
-                    )
+                    if aux_selection is None:
+                        vert_pred = model.vertical_transports[model._pair_key(lower, upper)](
+                            outputs.latents[lower][:, : first_step.size(1)]
+                        )
+                        teacher_tokens = targets[:, : first_step.size(1)]
+                        teacher_emb = model.backbone.embed_tokens(teacher_tokens)
+                        rhs = model.advance_adapters[str(upper)](
+                            vert_pred,
+                            teacher_emb,
+                            relpos_index=1,
+                        )
+                    else:
+                        sample_indices = outputs.rollout[lower].sample_indices[1]
+                        origin_batch = aux_selection.batch_indices[sample_indices]
+                        origin_pos = aux_selection.positions[sample_indices]
+                        vert_pred = model.vertical_transports[model._pair_key(lower, upper)](
+                            outputs.latents[lower][origin_batch, origin_pos]
+                        )
+                        teacher_tokens = targets[origin_batch, origin_pos].unsqueeze(1)
+                        teacher_emb = model.backbone.embed_tokens(teacher_tokens)
+                        rhs = model.advance_adapters[str(upper)](
+                            vert_pred.unsqueeze(1),
+                            teacher_emb,
+                            relpos_index=1,
+                        ).squeeze(1)
                     lhs = model.vertical_transports[model._pair_key(lower, upper)](
                         first_step
                     )

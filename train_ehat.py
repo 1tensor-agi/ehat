@@ -11,7 +11,8 @@ from typing import Optional
 import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from src.models import BucketedGPT, BucketedGPTConfig, EHATModel, EHATModelConfig
+from src.eval import sample_context_positions
+from src.models import AuxTokenSelection, BucketedGPT, BucketedGPTConfig, EHATModel, EHATModelConfig
 from src.train import EHATLossConfig, compute_ehat_losses, get_ablation_spec, linear_anneal, list_ablation_names
 from src.train.common import (
     ContextOracleReplayBuffer,
@@ -96,6 +97,8 @@ class TrainEHATArgs:
     context_oracle_replay_batch_size: int
     context_oracle_replay_refresh_every: int
     context_oracle_replay_weight: float
+    aux_loss_fraction: float
+    aux_loss_max_samples: int
 
 
 def get_args() -> TrainEHATArgs:
@@ -169,6 +172,8 @@ def get_args() -> TrainEHATArgs:
     parser.add_argument("--context-oracle-replay-batch-size", type=int, default=0)
     parser.add_argument("--context-oracle-replay-refresh-every", type=int, default=0)
     parser.add_argument("--context-oracle-replay-weight", type=float, default=1.0)
+    parser.add_argument("--aux-loss-fraction", type=float, default=0.25)
+    parser.add_argument("--aux-loss-max-samples", type=int, default=0)
     args = parser.parse_args()
     return TrainEHATArgs(
         train_bin=args.train_bin,
@@ -224,6 +229,8 @@ def get_args() -> TrainEHATArgs:
         context_oracle_replay_batch_size=args.context_oracle_replay_batch_size,
         context_oracle_replay_refresh_every=args.context_oracle_replay_refresh_every,
         context_oracle_replay_weight=args.context_oracle_replay_weight,
+        aux_loss_fraction=args.aux_loss_fraction,
+        aux_loss_max_samples=args.aux_loss_max_samples,
     )
 
 
@@ -300,6 +307,25 @@ def build_backbone_and_ehat(args: TrainEHATArgs) -> tuple[BucketedGPT, EHATModel
         mtp_horizon=args.mtp_horizon if ablation.enable_mtp_baseline else 0,
     )
     return backbone, EHATModel(backbone, ehat_cfg)
+
+
+def build_aux_selection(
+    targets: torch.Tensor,
+    args: TrainEHATArgs,
+    ablation,
+) -> Optional[AuxTokenSelection]:
+    if not (ablation.enable_stage_a or ablation.enable_stage_b) or ablation.enable_stage_c:
+        return None
+    if args.aux_loss_fraction >= 1.0 and args.aux_loss_max_samples == 0:
+        return None
+    batch_indices, positions = sample_context_positions(
+        targets,
+        sample_fraction=args.aux_loss_fraction,
+        max_samples=args.aux_loss_max_samples,
+    )
+    if batch_indices.numel() == 0:
+        return None
+    return AuxTokenSelection(batch_indices=batch_indices, positions=positions)
 
 
 def main() -> None:
@@ -411,12 +437,14 @@ def main() -> None:
                 with torch.no_grad():
                     for _ in range(args.val_max_steps):
                         x_val, y_val = val_loader.next_batch(device)
+                        aux_selection = build_aux_selection(y_val, args, ablation)
                         with amp_context():
                             outputs = ddp_model(
                                 x_val,
                                 y_val,
                                 teacher_force_ratio=teacher_force_ratio,
                                 stochastic_depth=False,
+                                aux_selection=aux_selection,
                             )
                             loss, metrics = compute_ehat_losses(
                                 raw_model,
@@ -427,6 +455,8 @@ def main() -> None:
                                 loss_cfg,
                                 collect_metrics=master_process,
                             )
+                        if master_process and aux_selection is not None:
+                            val_metrics["aux_tokens"] = val_metrics.get("aux_tokens", 0.0) + float(aux_selection.num_tokens)
                         val_total += loss.detach()
                         for key, value in metrics.items():
                             val_metrics[key] = val_metrics.get(key, 0.0) + float(value)
@@ -453,6 +483,7 @@ def main() -> None:
             train_loss_value = torch.zeros((), device=device)
             for micro_step in range(grad_accum_steps):
                 x, y = train_loader.next_batch(device)
+                aux_selection = build_aux_selection(y, args, ablation)
                 sync_context = (
                     ddp_model.no_sync()
                     if isinstance(ddp_model, DDP) and micro_step < grad_accum_steps - 1
@@ -465,6 +496,7 @@ def main() -> None:
                             y,
                             teacher_force_ratio=teacher_force_ratio,
                             stochastic_depth=ablation.enable_depth_dropout,
+                            aux_selection=aux_selection,
                         )
                         loss, train_metrics = compute_ehat_losses(
                             raw_model,
@@ -490,6 +522,8 @@ def main() -> None:
                                 )
                             if master_process:
                                 train_metrics.update(replay_metrics)
+                        if master_process and aux_selection is not None:
+                            train_metrics["aux_tokens"] = float(aux_selection.num_tokens)
                         train_loss_value = train_loss_value + loss.detach()
                         scaled_loss = loss / grad_accum_steps
                     scaled_loss.backward()
