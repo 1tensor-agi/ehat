@@ -115,6 +115,7 @@ class TrainingArgs:
     bucket_exits: tuple[int, ...]
     exit_loss_weight: float
     stochastic_depth_max_prob: float
+    activation_checkpointing: bool
     compile_model: bool
     init_from_hf: str
     qk_norm: Optional[bool]
@@ -146,6 +147,7 @@ def get_args() -> TrainingArgs:
     parser.add_argument("--bucket-exits", default="")
     parser.add_argument("--exit-loss-weight", type=float, default=0.0)
     parser.add_argument("--stochastic-depth-max-prob", type=float, default=0.0)
+    parser.add_argument("--activation-checkpointing", action="store_true")
     parser.add_argument("--compile-model", action="store_true")
     parser.add_argument("--init-from-hf", default="")
     parser.add_argument(
@@ -187,6 +189,7 @@ def get_args() -> TrainingArgs:
         bucket_exits=parse_bucket_exits(args.bucket_exits),
         exit_loss_weight=args.exit_loss_weight,
         stochastic_depth_max_prob=args.stochastic_depth_max_prob,
+        activation_checkpointing=args.activation_checkpointing,
         compile_model=args.compile_model,
         init_from_hf=args.init_from_hf,
         qk_norm=args.qk_norm,
@@ -300,6 +303,7 @@ def main() -> None:
                 args.init_from_hf,
                 bucket_exits=args.bucket_exits,
                 stochastic_depth_max_prob=args.stochastic_depth_max_prob,
+                activation_checkpointing=args.activation_checkpointing,
             )
             if args.sequence_length > model.config.block_size:
                 raise ValueError(
@@ -312,6 +316,7 @@ def main() -> None:
                 block_size=args.sequence_length,
                 bucket_exits=args.bucket_exits,
                 stochastic_depth_max_prob=args.stochastic_depth_max_prob,
+                activation_checkpointing=args.activation_checkpointing,
             )
             if args.qk_norm is not None:
                 overrides["qk_norm"] = args.qk_norm

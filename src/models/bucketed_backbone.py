@@ -8,6 +8,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
 
 from src.optim import Muon
 
@@ -45,6 +46,7 @@ class BucketedGPTConfig:
     attention_backend: str = "sdpa"
     bucket_exits: tuple[int, ...] = ()
     stochastic_depth_max_prob: float = 0.0
+    activation_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         if self.n_embd % self.n_head != 0:
@@ -373,12 +375,27 @@ class BucketedGPT(nn.Module):
         exit_logit_layer_set = (
             set(exit_logit_layers) if exit_logit_layers is not None else set(self.bucket_exits)
         )
+        use_activation_checkpointing = (
+            self.config.activation_checkpointing
+            and self.training
+            and freeze_after_bucket is None
+        )
 
         for layer_idx, block in enumerate(self.transformer["h"], start=1):
             layer_drop_mask[layer_idx] = (
                 stochastic_depth and self.training and block.drop_prob > 0.0
             )
-            x = block(x, stochastic_depth=stochastic_depth)
+            if use_activation_checkpointing:
+                x = activation_checkpoint(
+                    lambda hidden_states, current_block=block: current_block(
+                        hidden_states,
+                        stochastic_depth=stochastic_depth,
+                    ),
+                    x,
+                    use_reentrant=False,
+                )
+            else:
+                x = block(x, stochastic_depth=stochastic_depth)
             if freeze_after_bucket is not None:
                 active = freeze_after_bucket.buckets < layer_idx
                 if active.any():
@@ -421,6 +438,7 @@ class BucketedGPT(nn.Module):
         *,
         bucket_exits: tuple[int, ...] = (),
         stochastic_depth_max_prob: float = 0.0,
+        activation_checkpointing: bool = False,
     ) -> "BucketedGPT":
         try:
             from transformers import GPT2LMHeadModel
@@ -445,6 +463,7 @@ class BucketedGPT(nn.Module):
             qk_norm=False,
             bucket_exits=bucket_exits,
             stochastic_depth_max_prob=stochastic_depth_max_prob,
+            activation_checkpointing=activation_checkpointing,
         )
         model = cls(config)
 

@@ -75,6 +75,7 @@ class TrainEHATArgs:
     teacher_force_end: float
     ablation: str
     stochastic_depth_max_prob: float
+    activation_checkpointing: bool
     qk_norm: Optional[bool]
     activation: Optional[str]
     position_embedding_type: Optional[str]
@@ -135,6 +136,7 @@ def get_args() -> TrainEHATArgs:
     parser.add_argument("--teacher-force-end", type=float, default=0.3)
     parser.add_argument("--ablation", choices=list_ablation_names(), default="stage_a_fixed")
     parser.add_argument("--stochastic-depth-max-prob", type=float, default=0.1)
+    parser.add_argument("--activation-checkpointing", action="store_true")
     parser.add_argument(
         "--qk-norm",
         action=argparse.BooleanOptionalAction,
@@ -209,6 +211,7 @@ def get_args() -> TrainEHATArgs:
         teacher_force_end=args.teacher_force_end,
         ablation=args.ablation,
         stochastic_depth_max_prob=args.stochastic_depth_max_prob,
+        activation_checkpointing=args.activation_checkpointing,
         qk_norm=args.qk_norm,
         activation=args.activation,
         position_embedding_type=args.position_embedding_type,
@@ -264,6 +267,7 @@ def build_backbone_and_ehat(args: TrainEHATArgs) -> tuple[BucketedGPT, EHATModel
             args.init_from_hf,
             bucket_exits=bucket_exits,
             stochastic_depth_max_prob=args.stochastic_depth_max_prob,
+            activation_checkpointing=args.activation_checkpointing,
         )
         if args.sequence_length > backbone.config.block_size:
             raise ValueError(
@@ -276,6 +280,7 @@ def build_backbone_and_ehat(args: TrainEHATArgs) -> tuple[BucketedGPT, EHATModel
             "block_size": args.sequence_length,
             "bucket_exits": args.bucket_exits or (),
             "stochastic_depth_max_prob": args.stochastic_depth_max_prob,
+            "activation_checkpointing": args.activation_checkpointing,
         }
         if args.qk_norm is not None:
             overrides["qk_norm"] = args.qk_norm
