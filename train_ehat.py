@@ -357,7 +357,7 @@ def main() -> None:
         if args.compile_model and hasattr(torch, "compile"):
             model = torch.compile(model)
 
-        ddp_model = DDP(model, device_ids=[device.index]) if torch.distributed.is_initialized() else model
+        ddp_model = DDP(model, device_ids=[device.index], find_unused_parameters=True) if torch.distributed.is_initialized() else model
         raw_model = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
 
         if args.total_batch_size % (args.device_batch_size * world_size) != 0:

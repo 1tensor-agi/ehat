@@ -118,15 +118,24 @@ def _project_rollout_rows(
 
 
 def _js_divergence_from_logits(p_logits: torch.Tensor, q_logits: torch.Tensor) -> torch.Tensor:
-    p_log = F.log_softmax(p_logits.float(), dim=-1)
-    q_log = F.log_softmax(q_logits.float(), dim=-1)
-    p = p_log.exp()
-    q = q_log.exp()
-    m = 0.5 * (p + q)
-    m_log = m.clamp_min(1e-8).log()
-    kl_pm = (p * (p_log - m_log)).sum(dim=-1)
-    kl_qm = (q * (q_log - m_log)).sum(dim=-1)
-    return 0.5 * (kl_pm + kl_qm)
+    # Chunked computation to avoid materializing full (B*T, V) probability tensors
+    flat_p = p_logits.reshape(-1, p_logits.size(-1))
+    flat_q = q_logits.reshape(-1, q_logits.size(-1))
+    chunk_size = max(1, min(256, flat_p.size(0)))
+    js_parts = []
+    for i in range(0, flat_p.size(0), chunk_size):
+        p_chunk = flat_p[i : i + chunk_size].float()
+        q_chunk = flat_q[i : i + chunk_size].float()
+        p_log = F.log_softmax(p_chunk, dim=-1)
+        q_log = F.log_softmax(q_chunk, dim=-1)
+        p = p_log.exp()
+        q = q_log.exp()
+        m = 0.5 * (p + q)
+        m_log = m.clamp_min(1e-8).log()
+        kl_pm = (p * (p_log - m_log)).sum(dim=-1)
+        kl_qm = (q * (q_log - m_log)).sum(dim=-1)
+        js_parts.append(0.5 * (kl_pm + kl_qm))
+    return torch.cat(js_parts, dim=0).view(p_logits.shape[:-1])
 
 
 def _token_ce_sparse(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:

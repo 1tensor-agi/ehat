@@ -465,11 +465,26 @@ class EHATModel(nn.Module):
         latent: torch.Tensor,
         logits: torch.Tensor,
     ) -> torch.Tensor:
-        probs = logits.float().softmax(dim=-1)
-        entropy = -(probs * probs.clamp_min(1e-8).log()).sum(dim=-1, keepdim=True)
-        topk = probs.topk(k=2, dim=-1)
-        max_prob = topk.values[..., :1]
-        margin = topk.values[..., :1] - topk.values[..., 1:2]
+        # Chunked computation to avoid materializing full (B*T, V) softmax at once
+        orig_shape = logits.shape[:-1]  # (B, T)
+        flat_logits = logits.view(-1, logits.size(-1))  # (B*T, V)
+        chunk_size = max(1, min(256, flat_logits.size(0)))
+        entropy_parts = []
+        max_prob_parts = []
+        margin_parts = []
+        for i in range(0, flat_logits.size(0), chunk_size):
+            chunk = flat_logits[i : i + chunk_size].float()
+            lp = chunk.log_softmax(dim=-1)
+            ent = -(lp.exp() * lp).sum(dim=-1, keepdim=True)
+            entropy_parts.append(ent.to(latent.dtype))
+            topk_vals, topk_idx = chunk.topk(k=2, dim=-1)
+            topk_lp = torch.gather(lp, -1, topk_idx)
+            topk_p = topk_lp.exp()
+            max_prob_parts.append(topk_p[:, :1].to(latent.dtype))
+            margin_parts.append((topk_p[:, :1] - topk_p[:, 1:2]).to(latent.dtype))
+        entropy = torch.cat(entropy_parts, dim=0).view(*orig_shape, 1)
+        max_prob = torch.cat(max_prob_parts, dim=0).view(*orig_shape, 1)
+        margin = torch.cat(margin_parts, dim=0).view(*orig_shape, 1)
         latent_norm = latent.norm(dim=-1, keepdim=True)
         return torch.cat([latent, entropy, max_prob, margin, latent_norm], dim=-1)
 
